@@ -77,17 +77,17 @@
 
 // 舵向机械零位(编码器0~8191): 轮子朝正前方时舵向电机的编码器值
 // 标定: 上电后手动把轮子摆正, 读 steer->measure.total_angle, 除以 ECD_ANGLE_COEF_DJI(0.043945) 即为该值
-#define LF_STEER_ECD 3410
+#define LF_STEER_ECD 3450
 #define RF_STEER_ECD 2400
 #define LB_STEER_ECD 1020
-#define RB_STEER_ECD 8150
+#define RB_STEER_ECD 6200
 
 // #define GYRO2GIMBAL_DIR_YAW 1   // 陀螺仪数据相较于云台的yaw的方向,1为相同,-1为相反
 // #define GYRO2GIMBAL_DIR_PITCH 1 // 陀螺仪数据相较于云台的pitch的方向,1为相同,-1为相反
 // #define GYRO2GIMBAL_DIR_ROLL 1  // 陀螺仪数据相较于云台的roll的方向,1为相同,-1为相反
 
 // 自旋(小陀螺)参数, 舵轮底盘直接给底盘角速度, 单位°/s
-#define SPIN_WZ_CENTER_DPS    75.0f // 自旋中心角速度(°/s)
+#define SPIN_WZ_CENTER_DPS    100.0f // 自旋中心角速度(°/s)
 #define SPIN_WZ_AMPLITUDE_DPS  80.0f // 自旋角速度波动幅度(°/s)
 #define SPINT_WZ_FREQ_HZ       0.5f  // 2秒为一个自转周期
 #define SPIN_RECOVER_ANGLE_TOLERANCE 5.0f // 退出小陀螺时, 底盘-云台夹角对齐容差(°)

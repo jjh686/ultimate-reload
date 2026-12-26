@@ -70,9 +70,6 @@ static Referee_Interactive_info_t ui_data; // UI数据，将底盘中的数据�
 
 static SwerveWheel_s swerve[4]; // 4个舵轮轮组(驱动轮+舵向电机+几何参数)
 
-/* 用于自旋变速策略的时间变量 */
-static float sin_t;
-
 /* 下档(NO_FOLLOW): 1=刚拨入下档, 需要把舵向回正到 0°(标定正前) */
 static uint8_t nofollow_need_home = 1;
 
@@ -176,7 +173,7 @@ void ChassisInit()
         .can_init_config.can_handle = &hcan1,
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 8.0f,
+                .Kp = 5.0f,
                 .Ki = 0,
                 .Kd = 0,
                 .DeadBand = 0.5f,
@@ -398,18 +395,13 @@ void ChassisTask()
     switch (chassis_cmd_recv.chassis_mode)
     {
     case CHASSIS_NO_FOLLOW: // 底盘不旋转,但维持全向机动,一般用于调整云台姿态
-        sin_t = 0.0f;
         chassis_cmd_recv.wz = 0;
         break;
     case CHASSIS_FOLLOW_GIMBAL_YAW: // 跟随云台,以误差角度平方为速度输出
         chassis_cmd_recv.wz = chassis_cmd_recv.offset_angle * fabsf(chassis_cmd_recv.offset_angle);
         break;
-    case CHASSIS_ROTATE: // 自旋,同时保持全向机动
-        sin_t += 0.005f;
-        if (sin_t > 1000.0f)
-            sin_t -= 1000.0f;
-        float s = arm_sin_f32(2.0f * PI * SPINT_WZ_FREQ_HZ * sin_t);
-        chassis_cmd_recv.wz = SPIN_WZ_CENTER_DPS + SPIN_WZ_AMPLITUDE_DPS * s;
+    case CHASSIS_ROTATE: // 自旋,同时保持全向机动; 匀速自旋
+        chassis_cmd_recv.wz = SPIN_WZ_CENTER_DPS;
         break;
     case CHASSIS_RECOVER: // 小陀螺退出过渡: 保持低速自旋等待对齐, 平移置零
         chassis_cmd_recv.wz = SPIN_WZ_CENTER_DPS * 0.5f;
