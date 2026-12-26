@@ -21,9 +21,9 @@
 #include "stdint.h"
 
 /* 开发板类型定义,烧录时注意不要弄错对应功能;修改定义后需要重新编译,只能存在一个定义! */
-#define ONE_BOARD // 单板控制整车
-// #define CHASSIS_BOARD //底盘板
-//#define GIMBAL_BOARD  //云台板
+// #define ONE_BOARD // 单板控制整车
+#define CHASSIS_BOARD //底盘板
+// #define GIMBAL_BOARD  //云台板
 
 #define VISION_USE_VCP  // 使用虚拟串口发送视觉数据
 // #define VISION_USE_UART // 使用串口发送视觉数据
@@ -63,6 +63,27 @@
 #define NUM_PER_CIRCLE 10            // 拨盘一圈的装载量
 #define PITCH_FFA  8900
 #define PITCH_FFB  1800
+
+// 重装云台双 GM6020(电压模式 0x1FF) 实物 ID 定义
+#define GIMBAL_PITCH_MOTOR_ID   1u      // Pitch GM6020 (CAN2, rx=0x205)
+#define GIMBAL_YAW_MOTOR_ID     2u      // Yaw   GM6020 (CAN2, rx=0x206)
+#define GIMBAL_DOCK_2006_ID     4u      // 结合机构 M2006 (CAN2, rx=0x204)
+
+// 重装 Pitch 空载/重载双重力前馈参数 (电压 counts, 首次上电默认置 0, 确认方向后再标定填入)
+// 公式: u_ff = (ff_cos * cos(pitch) + ff_sin * sin(pitch)) * (24.0f / V_bus)
+#define PITCH_FF_EMPTY_COS      0.0f    // 空载(未挂载42mm发射机构) cos项
+#define PITCH_FF_EMPTY_SIN      0.0f    // 空载 sin项
+#define PITCH_FF_LOADED_COS     0.0f    // 重载(已挂载42mm发射机构) cos项
+#define PITCH_FF_LOADED_SIN     0.0f    // 重载 sin项
+#define PITCH_LOAD_BLEND_S      0.4f    // 空载<->重载参数平滑过渡时间 (s)
+
+// 结合机构 M2006 (CAN2, ID 4) 手动点动与堵转保护参数
+// 注意: dji_motor 速度环单位为转子角速度 °/s (1 rpm = 6 °/s), 2006 减速比 36:1
+#define DOCK_2006_REDUCTION_RATIO 36.0f   // M2006 减速比
+#define DOCK_2006_SPEED_APS       1800.0f // 手动点动转速: 1800 °/s = 300 rpm转子 (输出轴约 8.3 rpm)
+#define DOCK_2006_STALL_CURR_TH   4500.0f // 堵转电流阈值 (C610满量程 ±10000 ≈ ±10A, 4500 ≈ 4.5A)
+#define DOCK_2006_STALL_SPD_APS   120.0f  // 堵转低速阈值 (转子角速度 < 120 °/s ≈ 20 rpm)
+#define DOCK_2006_STALL_TIME_MS   150u    // 连续过流且低速确认堵转时长 (ms), 触发后自动卸力防烧电机
 
 // 机器人底盘修改的参数,单位为mm(毫米)
 // 正方形舵轮底盘: 纵向轴距 == 横向轮距

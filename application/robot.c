@@ -31,8 +31,8 @@ void RobotInit()
 
 #if defined(ONE_BOARD) || defined(GIMBAL_BOARD)
     RobotCMDInit();
-    //GimbalInit();
-    //ShootInit();
+    GimbalInit();
+    // ShootInit(); // 当前专测云台三颗电机(Pitch ID1 / Yaw ID2 / 结合2006 ID4), 联调发射时再取消注释
 #endif
 
 #if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
@@ -49,8 +49,8 @@ void RobotTask()
 {
 #if defined(ONE_BOARD) || defined(GIMBAL_BOARD)
     RobotCMDTask();
-   // GimbalTask();
-   // ShootTask();
+    GimbalTask();
+    // ShootTask(); // 联调发射时再取消注释
 #endif
 
 #if defined(ONE_BOARD) || defined(CHASSIS_BOARD)

@@ -49,7 +49,7 @@ typedef struct
 } SwerveCfg_s;
 
 /*上下板是否成功通信*/
-// volatile uint8_t dbg_can_comm_online;
+volatile uint8_t dbg_can_comm_online;
 
 /* 底盘应用包含的模块和信息存储,底盘是单例模式,因此不需要为底盘建立单独的结构体 */
 #ifdef CHASSIS_BOARD // 如果是底盘板,使用板载IMU获取底盘转动角速度
@@ -235,6 +235,7 @@ void ChassisInit()
         },
         .recv_data_len = sizeof(Chassis_Ctrl_Cmd_s),
         .send_data_len = sizeof(Chassis_Upload_Data_s),
+        .daemon_count = 100, // 1s 未收到帧判定双板通信离线
     };
     chasiss_can_comm = CANCommInit(&comm_conf); // can comm初始化
 #endif                                          // CHASSIS_BOARD

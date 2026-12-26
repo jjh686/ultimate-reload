@@ -5,175 +5,450 @@
 #include "message_center.h"
 #include "general_def.h"
 #include "bmi088.h"
+#include "bsp_dwt.h"
+#include "arm_math.h"
+#include <math.h>
 
-static attitude_t *gimba_IMU_data; // 云台IMU数据
-static DJIMotorInstance *yaw_motor, *pitch_motor;
-static DJIMotorInstance *gimbal_2006; // 云台侧 M2006 电机(CAN2, ID4)
-#define GIMBAL_2006_RPM 300.0f       // 旋转速度(转子rpm), 按手感调
-static float pitch_current_ff;
-static float yaw_speed_ff;
+/* ==================== 重装云台参数结构体与状态枚举 ==================== */
+typedef struct
+{
+    float angle_kp;     // 角度外环 Kp
+    float speed_kp;     // 速度内环 Kp
+    float speed_ki;     // 速度内环 Ki
+    float speed_maxout; // 速度内环电压输出限幅 (counts, GM6020 电压模式最大 25000)
+    float ff_cos;       // 重力前馈 cos(pitch) 系数 (counts)
+    float ff_sin;       // 重力前馈 sin(pitch) 系数 (counts)
+} PitchProfile_s;
+
+typedef enum
+{
+    DOCK_IDLE = 0,       // 停止/卸力
+    DOCK_MOVING_POS = 1, // 正向点动中 (左开关1中档)
+    DOCK_MOVING_NEG = 2, // 反向点动中 (左开关1下档)
+    DOCK_STALL_POS = 3,  // 正向顶死堵转, 已自动卸力锁存 (拨上档或切反转即解锁)
+    DOCK_STALL_NEG = 4,  // 反向顶死堵转, 已自动卸力锁存 (拨上档或切正转即解锁)
+} Dock_2006_State_e;
+
+/* ==================== 电机与消息实例 ==================== */
+static attitude_t *gimba_IMU_data;                // 云台IMU数据
+static DJIMotorInstance *yaw_motor, *pitch_motor; // Yaw(ID2), Pitch(ID1), 统一 0x1FF 电压模式
+static DJIMotorInstance *gimbal_2006;             // 结合机构 M2006(CAN2, ID4, 0x200)
+
+static Publisher_t *gimbal_pub;
+static Subscriber_t *gimbal_sub;
+static Gimbal_Upload_Data_s gimbal_feedback_data;
+static Gimbal_Ctrl_Cmd_s gimbal_cmd_recv;
+
+/* ==================== 内部状态量 ==================== */
+static float pitch_angle_fb;    // Pitch IMU 角度 (°)
+static float pitch_rate_fb;     // Pitch IMU 角速度 (°/s)
+static float yaw_rate_fb;       // Yaw   IMU 角速度 (°/s)
+
+static float pitch_voltage_ff;  // Pitch 电压前馈 (重力补偿 counts)
+static float yaw_speed_ff;      // Yaw 速度环前馈 (°/s, 底盘旋转自稳补偿)
+static float yaw_voltage_ff;    // Yaw 电压前馈 (BEMF 反电动势补偿 counts)
+
 static float last_offset = 0.0f;
-static float d_offset;
+static uint32_t gimbal_dt_cnt = 0;
 
-static float pitch_angle_fb;
-static float pitch_rate_fb;
-static float yaw_rate_fb;   // yaw角速度反馈(deg/s),由rad/s转换
+/* Pitch 空载<->重载过渡系数: 0.0=纯空载, 1.0=纯重载 */
+static float pitch_load_alpha = 0.0f;
 
-static Publisher_t *gimbal_pub;                   // 云台应用消息发布者(云台反馈给cmd)
-static Subscriber_t *gimbal_sub;                  // cmd控制消息订阅者
-static Gimbal_Upload_Data_s gimbal_feedback_data; // 回传给cmd的云台状态信息
-static Gimbal_Ctrl_Cmd_s gimbal_cmd_recv;   // 来自cmd的控制信息
+/* 结合 M2006 堵转检测与行程标定状态 */
+static Dock_2006_State_e dock_state = DOCK_IDLE;
+static uint8_t dock_zero_inited = 0;
+static float dock_zero_rotor_deg = 0.0f;
+static uint8_t dock_stall_counting = 0;
+static uint32_t dock_stall_t0 = 0;
+static uint8_t dock_pos_stop_valid = 0;
+static uint8_t dock_neg_stop_valid = 0;
 
+/* ==================== 在线调参变量 (EmberProbe 可直接修改并实时生效) ==================== */
+/* Yaw 保守安全初值 (电压模式 0x1FF, 先确认方向无误再逐步加大增益) */
+volatile float dbg_yaw_akp       = 4.0f;     // 角度环 Kp
+volatile float dbg_yaw_skp       = 30.0f;    // 速度环 Kp
+volatile float dbg_yaw_ski       = 0.0f;     // 速度环 Ki (初测置0防积分飞车)
+volatile float dbg_yaw_smaxout   = 10000.0f; // 电压限幅 (稳后可逐步放到 20000~24000)
+volatile float dbg_yaw_ff_gain   = 0.0f;     // 底盘跟随角速度前馈系数 (初测置0, 稳后可试 0.6~0.8)
+volatile float dbg_yaw_bemf_ff   = 0.0f;     // 反电动势电压前馈 (counts / (°/s), 稳后可参考哨兵标定)
 
-//pitch 重力前馈
-//volatile int32_t dbg_pitch_spd10;
+/* Pitch 空载 / 重载双参数集 (电压模式 0x1FF, 首次上电默认前馈=0, 确认方向再标定) */
+volatile uint8_t dbg_pitch_load_mode = 0;    // 0=空载(未结合发射机构), 1=重载(已结合42mm发射机构)
+volatile float   dbg_bus_voltage_v   = 24.0f;// 母线电压(V), 供重力前馈归一化 (后续可接入裁判/超电电压)
+volatile PitchProfile_s dbg_pitch_empty = {
+    .angle_kp     = 4.0f,
+    .speed_kp     = 20.0f,
+    .speed_ki     = 0.0f,
+    .speed_maxout = 10000.0f,
+    .ff_cos       = PITCH_FF_EMPTY_COS,
+    .ff_sin       = PITCH_FF_EMPTY_SIN,
+};
+volatile PitchProfile_s dbg_pitch_loaded = {
+    .angle_kp     = 5.0f,
+    .speed_kp     = 30.0f,
+    .speed_ki     = 0.0f,
+    .speed_maxout = 16000.0f,
+    .ff_cos       = PITCH_FF_LOADED_COS,
+    .ff_sin       = PITCH_FF_LOADED_SIN,
+};
 
-//yaw轴调参
+/* 结合 M2006 点动与堵转阈值在线可调参数 */
+volatile float   dbg_dock_speed_aps  = DOCK_2006_SPEED_APS;     // 点动转速 (°/s, 1800 = 300rpm转子)
+volatile float   dbg_dock_stall_th   = DOCK_2006_STALL_CURR_TH; // 堵转电流阈值 (4500 ≈ 4.5A)
+volatile uint8_t dbg_dock_zero_reset = 0;                       // 置 1 清零行程原点并重新记录两端行程
 
-// volatile int32_t dbg_yaw_err10;     // 角度环误差 ×10 (度)  ← 主曲线
-// volatile int32_t dbg_yaw_aout10;    // 角度环输出 ×10 (deg/s) = 速度环目标
-// volatile int32_t dbg_yaw_smeas10;   // 速度环反馈 ×10 (deg/s = Gyro[2])
-// volatile int32_t dbg_yaw_sref10;    // ③ 速度环实际目标 ×10 (含前馈)
-// volatile int32_t dbg_yaw_sout;      // 速度环输出 (电流指令, ±20000)
-// volatile int32_t dbg_yaw_siout;     // 速度环积分项
-// volatile uint8_t dbg_yaw_stop;      // 1=使能 0=停机
-// volatile int16_t dbg_yaw_cur;       // 实际电流
+/* ==================== EmberProbe 观测曲线变量 ==================== */
+volatile uint8_t  dbg_yaw_online;
+volatile uint16_t dbg_yaw_ecd;
+volatile float    dbg_yaw_ref, dbg_yaw_fb, dbg_yaw_err, dbg_yaw_spd_fb;
+volatile float    dbg_yaw_out;
+volatile int16_t  dbg_yaw_cur;
+volatile uint8_t  dbg_yaw_temp;
 
-// /* ===== 在线整定 (EmberProbe 里可直接改) ===== */
-// volatile int32_t dbg_yaw_akp10 = 80;    // 角度环 Kp = 8.0
-// volatile int32_t dbg_yaw_skp10 = 600;   // 速度环 Kp = 60.0 (与GimbalInit一致)
-// volatile int32_t dbg_yaw_ski10 = 150;   // 速度环 Ki = 15.0 (与GimbalInit一致)
+volatile uint8_t  dbg_pitch_online;
+volatile uint16_t dbg_pitch_ecd;
+volatile float    dbg_pitch_ref, dbg_pitch_fb, dbg_pitch_err, dbg_pitch_spd_fb;
+volatile float    dbg_pitch_ff, dbg_pitch_out, dbg_pitch_load_alpha;
+volatile int16_t  dbg_pitch_cur;
+volatile uint8_t  dbg_pitch_temp;
 
-// /* ===== pitch 观测曲线 ===== */
-// volatile int32_t dbg_pitch_err10;    // 角度环误差 ×10 (度)  ← 主曲线
-// volatile int32_t dbg_pitch_aout10;   // 角度环输出 ×10 (deg/s) = 速度环目标
-// volatile int32_t dbg_pitch_smeas10;  // 速度环反馈 ×10 (deg/s = Gyro[0])
-// volatile int32_t dbg_pitch_siout;    // 速度环积分项
-// volatile int32_t dbg_pitch_out;
+volatile uint8_t  dbg_dock_online;
+volatile uint8_t  dbg_dock_state;
+volatile float    dbg_dock_out_deg;      // 相对零位的输出轴累计转角 (°)
+volatile float    dbg_dock_pos_stop_deg; // 正向堵转端点输出轴角 (°)
+volatile float    dbg_dock_neg_stop_deg; // 反向堵转端点输出轴角 (°)
+volatile float    dbg_dock_stroke_deg;   // 实测正反两端总行程 (°)
+volatile int16_t  dbg_dock_current;      // 2006 反馈电流 (原始值)
+volatile float    dbg_dock_spd_fb;       // 2006 反馈转子角速度 (°/s)
 
-// /* ===== pitch 在线整定 (EmberProbe 里可直接改) ===== */
-// volatile int32_t dbg_pitch_akp10 = 100;   // 角度环 Kp = 10.0
-// volatile int32_t dbg_pitch_skp10 = 240;   // 速度环 Kp = 24.0 (与GimbalInit一致)
-// volatile int32_t dbg_pitch_ski10 = 500;   // 速度环 Ki = 50.0 (与GimbalInit一致)
-// volatile int32_t dbg_pitch_ffa   = 8100;  // 前馈 cos 系数
-// volatile int32_t dbg_pitch_ffb   = 3200;  // 前馈 sin 系数
+/* ==================== 私有辅助函数 ==================== */
+static inline float LerpFloat(float a, float b, float alpha)
+{
+    return a + (b - a) * alpha;
+}
 
+static void ClearMotorPids(DJIMotorInstance *motor)
+{
+    PIDClear(&motor->motor_controller.angle_PID);
+    PIDClear(&motor->motor_controller.speed_PID);
+    PIDClear(&motor->motor_controller.current_PID);
+}
 
+/**
+ * @brief 更新 Yaw/Pitch 在线整定参数、空载/重载平滑插值及重力/自稳前馈
+ */
+static void GimbalUpdateParamsAndFF(float dt, uint8_t active)
+{
+    // 1. 同步 Yaw 在线参数 (带安全钳位, 防止误输非法值)
+    float y_akp = dbg_yaw_akp;
+    float y_skp = dbg_yaw_skp;
+    float y_ski = dbg_yaw_ski;
+    float y_max = dbg_yaw_smaxout;
+    LIMIT_MIN_MAX(y_akp, 0.0f, 50.0f);
+    LIMIT_MIN_MAX(y_skp, 0.0f, 500.0f);
+    LIMIT_MIN_MAX(y_ski, 0.0f, 1000.0f);
+    LIMIT_MIN_MAX(y_max, 0.0f, 24000.0f);
+    yaw_motor->motor_controller.angle_PID.Kp = y_akp;
+    yaw_motor->motor_controller.speed_PID.Kp = y_skp;
+    yaw_motor->motor_controller.speed_PID.Ki = y_ski;
+    yaw_motor->motor_controller.speed_PID.MaxOut = y_max;
 
+    // 2. Pitch 空载 <-> 重载平滑斜坡过渡
+    float target_alpha = (dbg_pitch_load_mode != 0u) ? 1.0f : 0.0f;
+    float max_step = (PITCH_LOAD_BLEND_S > 0.0f) ? (dt / PITCH_LOAD_BLEND_S) : 1.0f;
+    if (pitch_load_alpha < target_alpha)
+    {
+        pitch_load_alpha += max_step;
+        if (pitch_load_alpha > target_alpha)
+            pitch_load_alpha = target_alpha;
+    }
+    else if (pitch_load_alpha > target_alpha)
+    {
+        pitch_load_alpha -= max_step;
+        if (pitch_load_alpha < target_alpha)
+            pitch_load_alpha = target_alpha;
+    }
+    dbg_pitch_load_alpha = pitch_load_alpha;
 
-// static BMI088Instance *bmi088; // 云台IMU
+    float p_akp  = LerpFloat(dbg_pitch_empty.angle_kp,     dbg_pitch_loaded.angle_kp,     pitch_load_alpha);
+    float p_skp  = LerpFloat(dbg_pitch_empty.speed_kp,     dbg_pitch_loaded.speed_kp,     pitch_load_alpha);
+    float p_ski  = LerpFloat(dbg_pitch_empty.speed_ki,     dbg_pitch_loaded.speed_ki,     pitch_load_alpha);
+    float p_max  = LerpFloat(dbg_pitch_empty.speed_maxout, dbg_pitch_loaded.speed_maxout, pitch_load_alpha);
+    float ff_cos = LerpFloat(dbg_pitch_empty.ff_cos,       dbg_pitch_loaded.ff_cos,       pitch_load_alpha);
+    float ff_sin = LerpFloat(dbg_pitch_empty.ff_sin,       dbg_pitch_loaded.ff_sin,       pitch_load_alpha);
+
+    LIMIT_MIN_MAX(p_akp, 0.0f, 50.0f);
+    LIMIT_MIN_MAX(p_skp, 0.0f, 500.0f);
+    LIMIT_MIN_MAX(p_ski, 0.0f, 1000.0f);
+    LIMIT_MIN_MAX(p_max, 0.0f, 24000.0f);
+    pitch_motor->motor_controller.angle_PID.Kp = p_akp;
+    pitch_motor->motor_controller.speed_PID.Kp = p_skp;
+    pitch_motor->motor_controller.speed_PID.Ki = p_ski;
+    pitch_motor->motor_controller.speed_PID.MaxOut = p_max;
+
+    // 3. 计算角偏移微分 (带 ±180° 跨零折算与真实 dt)
+    float delta_offset = gimbal_cmd_recv.offset_angle - last_offset;
+    if (delta_offset > 180.0f)
+        delta_offset -= 360.0f;
+    else if (delta_offset < -180.0f)
+        delta_offset += 360.0f;
+    last_offset = gimbal_cmd_recv.offset_angle;
+
+    if (!active)
+    {
+        pitch_voltage_ff = 0.0f;
+        yaw_speed_ff     = 0.0f;
+        yaw_voltage_ff   = 0.0f;
+        return;
+    }
+
+    // 4. Pitch 重力前馈 (电压模式 counts, 按 24V 母线电压归一化)
+    float v_bus = dbg_bus_voltage_v;
+    LIMIT_MIN_MAX(v_bus, 18.0f, 28.0f);
+    float p_rad = pitch_angle_fb * DEGREE_2_RAD;
+    pitch_voltage_ff = (ff_cos * arm_cos_f32(p_rad) + ff_sin * arm_sin_f32(p_rad)) * (24.0f / v_bus);
+    LIMIT_MIN_MAX(pitch_voltage_ff, -12000.0f, 12000.0f);
+
+    // 5. Yaw 速度前馈(底盘自稳) + 电压前馈(反电动势补偿)
+    float ff_gain = dbg_yaw_ff_gain;
+    LIMIT_MIN_MAX(ff_gain, -2.0f, 2.0f);
+    yaw_speed_ff = ff_gain * (delta_offset / dt);
+    LIMIT_MIN_MAX(yaw_speed_ff, -400.0f, 400.0f);
+
+    float bemf_gain = dbg_yaw_bemf_ff;
+    LIMIT_MIN_MAX(bemf_gain, -30.0f, 30.0f);
+    yaw_voltage_ff = bemf_gain * yaw_motor->measure.speed_aps;
+    LIMIT_MIN_MAX(yaw_voltage_ff, -8000.0f, 8000.0f);
+}
+
+/**
+ * @brief 结合机构 M2006 (CAN2, ID4): 手动点动 + 过流堵转自动卸力保护 + 行程标定观测
+ */
+static void Dock2006Update(uint32_t now)
+{
+    const uint8_t online = DaemonIsOnline(gimbal_2006->daemon);
+    dbg_dock_online = online;
+
+    // 首次上线或手动置位复位标志时, 锁定当前位置为行程零点
+    if (online && (!dock_zero_inited || dbg_dock_zero_reset != 0u))
+    {
+        dock_zero_rotor_deg   = gimbal_2006->measure.total_angle;
+        dock_zero_inited      = 1;
+        dbg_dock_zero_reset   = 0;
+        dock_pos_stop_valid   = 0;
+        dock_neg_stop_valid   = 0;
+        dbg_dock_pos_stop_deg = 0.0f;
+        dbg_dock_neg_stop_deg = 0.0f;
+        dbg_dock_stroke_deg   = 0.0f;
+    }
+
+    const float out_deg = dock_zero_inited
+        ? (gimbal_2006->measure.total_angle - dock_zero_rotor_deg) / DOCK_2006_REDUCTION_RATIO
+        : 0.0f;
+    dbg_dock_out_deg = out_deg;
+    dbg_dock_current = gimbal_2006->measure.real_current;
+    dbg_dock_spd_fb  = gimbal_2006->measure.speed_aps;
+
+    const int8_t dir = (gimbal_cmd_recv.gimbal_mode == GIMBAL_ZERO_FORCE) ? 0 : gimbal_cmd_recv.motor2006_dir;
+
+    // 急停或左开关1拨回上档: 停止卸力并自动解除堵转锁存
+    if (dir == 0)
+    {
+        DJIMotorStop(gimbal_2006);
+        DJIMotorSetRef(gimbal_2006, 0.0f);
+        ClearMotorPids(gimbal_2006);
+        dock_state          = DOCK_IDLE;
+        dock_stall_counting = 0;
+        dbg_dock_state      = (uint8_t)dock_state;
+        return;
+    }
+
+    // 同方向已触发堵转锁存: 保持零力保护, 防止持续顶死烧坏 M2006 (拨回停止或反向即可解锁)
+    if ((dir > 0 && dock_state == DOCK_STALL_POS) ||
+        (dir < 0 && dock_state == DOCK_STALL_NEG))
+    {
+        DJIMotorStop(gimbal_2006);
+        DJIMotorSetRef(gimbal_2006, 0.0f);
+        dbg_dock_state = (uint8_t)dock_state;
+        return;
+    }
+
+    // 切换运动方向时清空上次堵转计数和 PID 积分
+    const Dock_2006_State_e target_state = (dir > 0) ? DOCK_MOVING_POS : DOCK_MOVING_NEG;
+    if (dock_state != target_state)
+    {
+        ClearMotorPids(gimbal_2006);
+        dock_state          = target_state;
+        dock_stall_counting = 0;
+    }
+
+    // 过流 + 低速双条件堵转检测 (仅在电机在线时判定)
+    float stall_th = dbg_dock_stall_th;
+    LIMIT_MIN_MAX(stall_th, 1500.0f, 8500.0f);
+    if (online &&
+        fabsf((float)gimbal_2006->measure.real_current) >= stall_th &&
+        fabsf(gimbal_2006->measure.speed_aps) <= DOCK_2006_STALL_SPD_APS)
+    {
+        if (!dock_stall_counting)
+        {
+            dock_stall_t0       = now;
+            dock_stall_counting = 1;
+        }
+        else if ((uint32_t)(now - dock_stall_t0) >= DOCK_2006_STALL_TIME_MS)
+        {
+            // 确认顶死到位: 立即停机卸力并锁存该方向, 记录端点位置和总行程
+            DJIMotorStop(gimbal_2006);
+            DJIMotorSetRef(gimbal_2006, 0.0f);
+            ClearMotorPids(gimbal_2006);
+            dock_stall_counting = 0;
+            if (dir > 0)
+            {
+                dock_state            = DOCK_STALL_POS;
+                dbg_dock_pos_stop_deg = out_deg;
+                dock_pos_stop_valid   = 1;
+            }
+            else
+            {
+                dock_state            = DOCK_STALL_NEG;
+                dbg_dock_neg_stop_deg = out_deg;
+                dock_neg_stop_valid   = 1;
+            }
+            if (dock_pos_stop_valid && dock_neg_stop_valid)
+                dbg_dock_stroke_deg = fabsf(dbg_dock_pos_stop_deg - dbg_dock_neg_stop_deg);
+
+            dbg_dock_state = (uint8_t)dock_state;
+            return;
+        }
+    }
+    else
+    {
+        dock_stall_counting = 0;
+    }
+
+    // 正常点动输出
+    float speed_aps = dbg_dock_speed_aps;
+    LIMIT_MIN_MAX(speed_aps, 0.0f, 6000.0f);
+    DJIMotorEnable(gimbal_2006);
+    DJIMotorOuterLoop(gimbal_2006, SPEED_LOOP);
+    DJIMotorSetRef(gimbal_2006, (dir > 0) ? speed_aps : -speed_aps);
+    dbg_dock_state = (uint8_t)dock_state;
+}
+
+/* ==================== 云台初始化与主任务 ==================== */
 void GimbalInit()
-{   
-    gimba_IMU_data = INS_Init(); // IMU先初始化,获取姿态数据指针赋给yaw电机的其他数据来源
-    // YAW
+{
+    gimba_IMU_data = INS_Init(); // IMU先初始化, 获取姿态数据指针
+
+    // YAW: GM6020 电压模式(0x1FF), 实物 CAN2 ID2 (反馈 0x206)
     Motor_Init_Config_s yaw_config = {
         .can_init_config = {
             .can_handle = &hcan2,
-            .tx_id = 1,
+            .tx_id = GIMBAL_YAW_MOTOR_ID,
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 8, // 8
-                .Ki = 0,
-                .Kd = 0,
-                .DeadBand = 0.5,
+                .Kp = 4.0f,
+                .Ki = 0.0f,
+                .Kd = 0.0f,
+                .DeadBand = 0.5f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 100,
-
-                .MaxOut = 500,
+                .IntegralLimit = 100.0f,
+                .MaxOut = 250.0f, // 初测限速 250 °/s, 稳后可放宽到 500
             },
             .speed_PID = {
-                .Kp = 150,  // 50
-                .Ki = 16, // 200
-                .Kd = 0,
+                .Kp = 30.0f,
+                .Ki = 0.0f,
+                .Kd = 0.0f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 3000,
-                .MaxOut = 20000,
+                .IntegralLimit = 2000.0f,
+                .MaxOut = 10000.0f,
             },
             .other_angle_feedback_ptr = &gimba_IMU_data->YawTotalAngle,
-            // 还需要增加角速度额外反馈指针,注意方向,ins_task.md中有c板的bodyframe坐标系说明
-            .other_speed_feedback_ptr = &yaw_rate_fb,   // 用转换后的deg/s反馈
-            .current_feedforward_ptr = &yaw_speed_ff,
+            .other_speed_feedback_ptr = &yaw_rate_fb,
+            .speed_feedforward_ptr    = &yaw_speed_ff,   // 修复原工程误填 current_feedforward_ptr 导致的空指针解引用
+            .current_feedforward_ptr  = &yaw_voltage_ff, // 电压模式 BEMF 前馈
         },
         .controller_setting_init_config = {
             .angle_feedback_source = OTHER_FEED,
             .speed_feedback_source = OTHER_FEED,
             .outer_loop_type = ANGLE_LOOP,
-            // .close_loop_type = SPEED_LOOP,
             .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
             .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
-            .feedforward_flag = SPEED_FEEDFORWARD,
+            .feedforward_flag = CURRENT_AND_SPEED_FEEDFORWARD,
         },
-        .motor_type = GM6020};
-    // PITCH
+        .motor_type = GM6020,
+    };
+
+    // PITCH: GM6020 电压模式(0x1FF), 实物 CAN2 ID1 (反馈 0x205)
     Motor_Init_Config_s pitch_config = {
         .can_init_config = {
             .can_handle = &hcan2,
-            .tx_id = 2,
+            .tx_id = GIMBAL_PITCH_MOTOR_ID,
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 10, // 10
-                .Ki = 0,
-                .Kd = 0,
+                .Kp = 4.0f,
+                .Ki = 0.0f,
+                .Kd = 0.0f,
+                .DeadBand = 0.2f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 100,
-                .MaxOut = 500,
+                .IntegralLimit = 100.0f,
+                .MaxOut = 200.0f, // 初测限速 200 °/s, 防重装 Pitch 猛甩
             },
             .speed_PID = {
-                .Kp = 50,  // 50
-                .Ki = 350, // 350
-                .Kd = 0,   // 0
+                .Kp = 20.0f,
+                .Ki = 0.0f,
+                .Kd = 0.0f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 2500,
-                .MaxOut = 20000,
+                .IntegralLimit = 2500.0f,
+                .MaxOut = 10000.0f,
             },
             .other_angle_feedback_ptr = &pitch_angle_fb,
-            // 还需要增加角速度额外反馈指针,注意方向,ins_task.md中有c板的bodyframe坐标系说明
             .other_speed_feedback_ptr = &pitch_rate_fb,
-            .current_feedforward_ptr = &pitch_current_ff,
+            .current_feedforward_ptr  = &pitch_voltage_ff, // 电压模式重力补偿前馈
         },
-        .motor_type = GM6020,
         .controller_setting_init_config = {
             .angle_feedback_source = OTHER_FEED,
             .speed_feedback_source = OTHER_FEED,
             .outer_loop_type = ANGLE_LOOP,
-            .close_loop_type = SPEED_LOOP | ANGLE_LOOP,
+            .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
             .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
             .feedforward_flag = CURRENT_FEEDFORWARD,
         },
+        .motor_type = GM6020,
     };
-    // M2006 电机(云台侧扩展), CAN2 ID4; 注意避开已用的 ID: 摩擦轮3508 1/2, 拨盘2006 3
+
+    // 结合机构 M2006 (C610): 实物 CAN2 ID4 (控 0x200, 反 0x204), 避开发射机构 1/2/3
     Motor_Init_Config_s motor2006_config = {
         .can_init_config = {
             .can_handle = &hcan2,
-            .tx_id = 4,
+            .tx_id = GIMBAL_DOCK_2006_ID,
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 10,
-                .Ki = 0,
-                .Kd = 0,
+                .Kp = 10.0f,
+                .Ki = 0.0f,
+                .Kd = 0.0f,
                 .DeadBand = 0.5f,
-                .IntegralLimit = 100,
+                .IntegralLimit = 100.0f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .MaxOut = 200,
+                .MaxOut = 1800.0f, // 预留后续一键位置环限速 (°/s)
             },
             .speed_PID = {
-                .Kp = 10,
-                .Ki = 1,
-                .Kd = 0,
+                .Kp = 3.0f,
+                .Ki = 0.2f,
+                .Kd = 0.0f,
                 .Improve = PID_Integral_Limit,
-                .IntegralLimit = 5000,
-                .MaxOut = 5000,
+                .IntegralLimit = 3000.0f,
+                .MaxOut = 6000.0f, // 电流环参考限幅 6A, 与堵转阈值配合防烧 2006
             },
             .current_PID = {
                 .Kp = 0.7f,
                 .Ki = 0.1f,
-                .Kd = 0,
+                .Kd = 0.0f,
                 .Improve = PID_Integral_Limit,
-                .IntegralLimit = 5000,
-                .MaxOut = 5000,
+                .IntegralLimit = 4000.0f,
+                .MaxOut = 6000.0f,
             },
         },
         .controller_setting_init_config = {
@@ -185,118 +460,91 @@ void GimbalInit()
         },
         .motor_type = M2006,
     };
-    // 电机对total_angle闭环,上电时为零,会保持静止,收到遥控器数据再动
-    yaw_motor = DJIMotorInit(&yaw_config);
+
+    yaw_motor   = DJIMotorInit(&yaw_config);
     pitch_motor = DJIMotorInit(&pitch_config);
     gimbal_2006 = DJIMotorInit(&motor2006_config);
 
+    // 上电默认全部停机卸力, 等 CMD 任务收到有效遥控状态后再使能
+    DJIMotorStop(yaw_motor);
+    DJIMotorStop(pitch_motor);
+    DJIMotorStop(gimbal_2006);
+    ClearMotorPids(yaw_motor);
+    ClearMotorPids(pitch_motor);
+    ClearMotorPids(gimbal_2006);
+
+    DWT_GetDeltaT(&gimbal_dt_cnt);
     gimbal_pub = PubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     gimbal_sub = SubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
 }
 
-/* 机器人云台控制核心任务,后续考虑只保留IMU控制,不再需要电机的反馈 */
 void GimbalTask()
 {
-    // 获取云台控制数据
-    // 后续增加未收到数据的处理
     SubGetMessage(gimbal_sub, &gimbal_cmd_recv);
 
+    float dt = DWT_GetDeltaT(&gimbal_dt_cnt);
+    if (dt <= 0.0f || dt > 0.1f)
+        dt = 0.005f; // RobotTask 默认 200Hz
+
     pitch_angle_fb = gimba_IMU_data->Pitch;
-    pitch_rate_fb  = gimba_IMU_data->Gyro[0] * RAD_2_DEGREE;   // IMU Gyro是rad/s,速度环要deg/s
-    yaw_rate_fb    = gimba_IMU_data->Gyro[2] * RAD_2_DEGREE;   // 同上
+    pitch_rate_fb  = gimba_IMU_data->Gyro[0] * RAD_2_DEGREE;
+    yaw_rate_fb    = gimba_IMU_data->Gyro[2] * RAD_2_DEGREE;
 
+    const uint8_t gimbal_active = (gimbal_cmd_recv.gimbal_mode != GIMBAL_ZERO_FORCE);
+    GimbalUpdateParamsAndFF(dt, gimbal_active);
 
-    // @todo:现在已不再需要电机反馈,实际上可以始终使用IMU的姿态数据来作为云台的反馈,yaw电机的offset只是用来跟随底盘
-    // 根据控制模式进行电机反馈切换和过渡,视觉模式在robot_cmd模块就已经设置好,gimbal只看yaw_ref和pitch_ref
     switch (gimbal_cmd_recv.gimbal_mode)
     {
-    // 停止
     case GIMBAL_ZERO_FORCE:
         DJIMotorStop(yaw_motor);
         DJIMotorStop(pitch_motor);
-        DJIMotorStop(gimbal_2006);
+        ClearMotorPids(yaw_motor);
+        ClearMotorPids(pitch_motor);
         break;
-    // 使用陀螺仪的反馈,底盘根据yaw电机的offset跟随云台或视觉模式采用
-    case GIMBAL_GYRO_MODE: // 后续只保留此模式
+    case GIMBAL_GYRO_MODE:
+    case GIMBAL_FREE_MODE:
         DJIMotorEnable(yaw_motor);
         DJIMotorEnable(pitch_motor);
         DJIMotorChangeFeed(yaw_motor, ANGLE_LOOP, OTHER_FEED);
         DJIMotorChangeFeed(yaw_motor, SPEED_LOOP, OTHER_FEED);
         DJIMotorChangeFeed(pitch_motor, ANGLE_LOOP, OTHER_FEED);
         DJIMotorChangeFeed(pitch_motor, SPEED_LOOP, OTHER_FEED);
-        DJIMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw); // yaw和pitch会在robot_cmd中处理好多圈和单圈
-        DJIMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch);
-        break;
-    // 云台自由模式,使用编码器反馈,底盘和云台分离,仅云台旋转,一般用于调整云台姿态(英雄吊射等)/能量机关
-    case GIMBAL_FREE_MODE: // 后续删除,或加入云台追地盘的跟随模式(响应速度更快)
-        DJIMotorEnable(yaw_motor);
-        DJIMotorEnable(pitch_motor);
-        DJIMotorChangeFeed(yaw_motor, ANGLE_LOOP, OTHER_FEED);
-        DJIMotorChangeFeed(yaw_motor, SPEED_LOOP, OTHER_FEED);
-        DJIMotorChangeFeed(pitch_motor, ANGLE_LOOP, OTHER_FEED);
-        DJIMotorChangeFeed(pitch_motor, SPEED_LOOP, OTHER_FEED);
-        DJIMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw); // yaw和pitch会在robot_cmd中处理好多圈和单圈
+        DJIMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw);
         DJIMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch);
         break;
     default:
+        DJIMotorStop(yaw_motor);
+        DJIMotorStop(pitch_motor);
         break;
     }
 
-    // 云台侧 M2006: 左开关1 上=停止, 中=顺时针转, 下=逆时针转
-    if (gimbal_cmd_recv.gimbal_mode == GIMBAL_ZERO_FORCE || gimbal_cmd_recv.motor2006_dir == 0)
-    {
-        DJIMotorStop(gimbal_2006);
-    }
-    else
-    {
-        DJIMotorEnable(gimbal_2006);
-        DJIMotorSetRef(gimbal_2006, (gimbal_cmd_recv.motor2006_dir > 0 ? GIMBAL_2006_RPM : -GIMBAL_2006_RPM));
-    }
+    // 结合机构 M2006 控制与堵转保护
+    Dock2006Update(HAL_GetTick());
 
-    // 在合适的地方添加pitch重力补偿前馈力矩
-    // 根据IMU姿态/pitch电机角度反馈计算出当前配重下的重力矩
-    pitch_current_ff = PITCH_FFA * arm_cos_f32(pitch_angle_fb * DEGREE_2_RAD)
-                     - PITCH_FFB * arm_sin_f32(pitch_angle_fb * DEGREE_2_RAD);  
+    // 更新 EmberProbe 观测变量
+    dbg_yaw_online   = DaemonIsOnline(yaw_motor->daemon);
+    dbg_yaw_ecd      = yaw_motor->measure.ecd;
+    dbg_yaw_ref      = gimbal_cmd_recv.yaw;
+    dbg_yaw_fb       = gimba_IMU_data->YawTotalAngle;
+    dbg_yaw_err      = yaw_motor->motor_controller.angle_PID.Err;
+    dbg_yaw_spd_fb   = yaw_rate_fb;
+    dbg_yaw_out      = yaw_motor->motor_controller.speed_PID.Output + yaw_voltage_ff;
+    dbg_yaw_cur      = yaw_motor->measure.real_current;
+    dbg_yaw_temp     = yaw_motor->measure.temperature;
 
-    // 设置反馈数据,主要是imu和yaw的ecd
-    gimbal_feedback_data.gimbal_imu_data = *gimba_IMU_data;
+    dbg_pitch_online = DaemonIsOnline(pitch_motor->daemon);
+    dbg_pitch_ecd    = pitch_motor->measure.ecd;
+    dbg_pitch_ref    = gimbal_cmd_recv.pitch;
+    dbg_pitch_fb     = pitch_angle_fb;
+    dbg_pitch_err    = pitch_motor->motor_controller.angle_PID.Err;
+    dbg_pitch_spd_fb = pitch_rate_fb;
+    dbg_pitch_ff     = pitch_voltage_ff;
+    dbg_pitch_out    = pitch_motor->motor_controller.speed_PID.Output + pitch_voltage_ff;
+    dbg_pitch_cur    = pitch_motor->measure.real_current;
+    dbg_pitch_temp   = pitch_motor->measure.temperature;
+
+    // 回传 IMU 与 Yaw 单圈角度给 CMD (供底盘跟随与姿态同步使用)
+    gimbal_feedback_data.gimbal_imu_data              = *gimba_IMU_data;
     gimbal_feedback_data.yaw_motor_single_round_angle = yaw_motor->measure.angle_single_round;
-
-    //YAW自稳前馈
-    d_offset = (gimbal_cmd_recv.offset_angle - last_offset) / 0.001f;
-    last_offset = gimbal_cmd_recv.offset_angle;
-    yaw_speed_ff = 0.8f * d_offset;
-
-    // // pitch 观测曲线
-    // dbg_pitch_err10   = (int32_t)((pitch_motor->motor_controller.angle_PID.Ref - pitch_motor->motor_controller.angle_PID.Measure) * 10.0f);
-    // dbg_pitch_aout10  = (int32_t)(pitch_motor->motor_controller.angle_PID.Output * 10.0f);
-    // dbg_pitch_smeas10 = (int32_t)(pitch_motor->motor_controller.speed_PID.Measure * 10.0f);
-    // dbg_pitch_siout   = (int32_t)pitch_motor->motor_controller.speed_PID.Iout;
-    // dbg_pitch_out = (int32_t)pitch_motor->motor_controller.speed_PID.Output;
-
-    /* ===== 在线整定:EmberProbe 改 dbg_* 变量即可实时生效 ===== */
-    // yaw PID
-    // yaw_motor->motor_controller.angle_PID.Kp = dbg_yaw_akp10 / 10.0f;
-    // yaw_motor->motor_controller.speed_PID.Kp = dbg_yaw_skp10 / 10.0f;
-    // yaw_motor->motor_controller.speed_PID.Ki = dbg_yaw_ski10 / 10.0f;
-    // pitch PID
-    // pitch_motor->motor_controller.angle_PID.Kp = dbg_pitch_akp10 / 10.0f;
-    // pitch_motor->motor_controller.speed_PID.Kp = dbg_pitch_skp10 / 10.0f;
-    // pitch_motor->motor_controller.speed_PID.Ki = dbg_pitch_ski10 / 10.0f;
-
-    // // yaw 观测曲线
-    // dbg_yaw_err10   = (int32_t)((yaw_motor->motor_controller.angle_PID.Ref - yaw_motor->motor_controller.angle_PID.Measure) * 10.0f);
-    // dbg_yaw_aout10  = (int32_t)(yaw_motor->motor_controller.angle_PID.Output * 10.0f);
-    // dbg_yaw_smeas10 = (int32_t)(yaw_motor->motor_controller.speed_PID.Measure * 10.0f);
-    // dbg_yaw_sout    = (int32_t)yaw_motor->motor_controller.speed_PID.Output;
-    // dbg_yaw_siout   = (int32_t)yaw_motor->motor_controller.speed_PID.Iout;
-    // dbg_yaw_cur     = (int16_t)yaw_motor->measure.real_current;
-    
-
-    // DJIMotorSetRef(yaw_motor, 80.0f);   // 恒定 300 deg/s
-
-   
-
-    // 推送消息
     PubPushMessage(gimbal_pub, (void *)&gimbal_feedback_data);
 }

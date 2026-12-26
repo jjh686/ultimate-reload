@@ -50,6 +50,7 @@ static Publisher_t *gimbal_cmd_pub;            // 云台控制消息发布者
 static Subscriber_t *gimbal_feed_sub;          // 云台反馈信息订阅者
 static Gimbal_Ctrl_Cmd_s gimbal_cmd_send;      // 传递给云台的控制信息
 static Gimbal_Upload_Data_s gimbal_fetch_data; // 从云台获取的反馈信息
+static uint8_t gimbal_pose_synced = 0;         // 上电首次收到云台IMU后再允许闭环,防止启动甩头
 
 static Publisher_t *shoot_cmd_pub;           // 发射控制消息发布者
 static Subscriber_t *shoot_feed_sub;         // 发射反馈信息订阅者
@@ -265,10 +266,12 @@ void RobotCMDInit()
         },
         .recv_data_len = sizeof(Chassis_Upload_Data_s),
         .send_data_len = sizeof(Chassis_Ctrl_Cmd_s),
+        .daemon_count = 100, // 1s 未收到帧判定双板通信离线
     };
     cmd_can_comm = CANCommInit(&comm_conf);
 #endif // GIMBAL_BOARD
     gimbal_cmd_send.pitch = 0;
+    gimbal_pose_synced = 0;
 
     JamReset(HAL_GetTick());
     robot_state = ROBOT_READY; // 启动时机器人进入工作模式,后续加入所有应用初始化完成之后再进入
@@ -398,10 +401,12 @@ static void RemoteControlSet()
      * 这里把 yaw/pitch 同步成 IMU 当前姿态并跳过累加, 切档瞬间不会跳.
      * 必须同时判断 robot_state: EmergencyHandler() 是在本函数之后才把模式改成零力的,
      * 只看 gimbal_mode 会漏掉急停期间. */
-    if (gimbal_cmd_send.gimbal_mode == GIMBAL_ZERO_FORCE || robot_state == ROBOT_STOP)
+    if (gimbal_cmd_send.gimbal_mode == GIMBAL_ZERO_FORCE || robot_state == ROBOT_STOP || !gimbal_pose_synced)
     {
         gimbal_cmd_send.yaw   = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle;
         gimbal_cmd_send.pitch = gimbal_fetch_data.gimbal_imu_data.Pitch;
+        if (!gimbal_pose_synced)
+            gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
         chassis_cmd_send.vx = 0; // 停止档底盘也不输出速度
         chassis_cmd_send.vy = 0;
     }
@@ -704,7 +709,12 @@ void RobotCMDTask()
     chassis_fetch_data = *(Chassis_Upload_Data_s *)CANCommGet(cmd_can_comm);
 #endif // GIMBAL_BOARD
     const uint8_t shoot_feedback_updated = SubGetMessage(shoot_feed_sub, &shoot_fetch_data);
-    SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data);
+    if (SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data) && !gimbal_pose_synced)
+    {
+        gimbal_cmd_send.yaw   = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle;
+        gimbal_cmd_send.pitch = gimbal_fetch_data.gimbal_imu_data.Pitch;
+        gimbal_pose_synced = 1;
+    }
 
     // 根据gimbal的反馈值计算云台和底盘正方向的夹角,不需要传参,通过static私有变量完成
     CalcOffsetAngle();
