@@ -22,8 +22,8 @@
 
 /* 开发板类型定义,烧录时注意不要弄错对应功能;修改定义后需要重新编译,只能存在一个定义! */
 // #define ONE_BOARD // 单板控制整车
-#define CHASSIS_BOARD //底盘板
-// #define GIMBAL_BOARD  //云台板
+// #define CHASSIS_BOARD //底盘板
+#define GIMBAL_BOARD  //云台板
 
 #define VISION_USE_VCP  // 使用虚拟串口发送视觉数据
 // #define VISION_USE_UART // 使用串口发送视觉数据
@@ -84,6 +84,9 @@
 #define DOCK_2006_STALL_CURR_TH   4500.0f // 堵转电流阈值 (C610满量程 ±10000 ≈ ±10A, 4500 ≈ 4.5A)
 #define DOCK_2006_STALL_SPD_APS   120.0f  // 堵转低速阈值 (转子角速度 < 120 °/s ≈ 20 rpm)
 #define DOCK_2006_STALL_TIME_MS   150u    // 连续过流且低速确认堵转时长 (ms), 触发后自动卸力防烧电机
+// FS-i6X 通道5 (VRA 旋钮 -> knob_l = raw - 240, 左端≈0 / 居中≈768 / 右端≈1567)
+#define DOCK_VRA_NEG_TH           400     // knob_l < 400  (左拧): 结合2006反转 (-1)
+#define DOCK_VRA_POS_TH           1150    // knob_l > 1150 (右拧): 结合2006正转 (+1); 400~1150 为中间停止死区
 
 // 机器人底盘修改的参数,单位为mm(毫米)
 // 正方形舵轮底盘: 纵向轴距 == 横向轮距
@@ -235,7 +238,7 @@ typedef struct
     float offset_angle;
     
     gimbal_mode_e gimbal_mode;
-    int8_t motor2006_dir; // 云台侧M2006: 1=顺时针, -1=逆时针, 0=停止(左开关1 中/下/上)
+    int8_t motor2006_dir; // 云台侧结合M2006: 1=正转, -1=反转, 0=停止 (由FS-i6X CH5 旋钮VRA控制)
 } Gimbal_Ctrl_Cmd_s;
 
 // cmd发布的发射控制数据,由shoot订阅

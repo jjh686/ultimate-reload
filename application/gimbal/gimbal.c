@@ -23,10 +23,10 @@ typedef struct
 typedef enum
 {
     DOCK_IDLE = 0,       // 停止/卸力
-    DOCK_MOVING_POS = 1, // 正向点动中 (左开关1中档)
-    DOCK_MOVING_NEG = 2, // 反向点动中 (左开关1下档)
-    DOCK_STALL_POS = 3,  // 正向顶死堵转, 已自动卸力锁存 (拨上档或切反转即解锁)
-    DOCK_STALL_NEG = 4,  // 反向顶死堵转, 已自动卸力锁存 (拨上档或切正转即解锁)
+    DOCK_MOVING_POS = 1, // 正向点动中 (CH5 VRA旋钮右拧)
+    DOCK_MOVING_NEG = 2, // 反向点动中 (CH5 VRA旋钮左拧)
+    DOCK_STALL_POS = 3,  // 正向顶死堵转, 已自动卸力锁存 (VRA回中或左拧即解锁)
+    DOCK_STALL_NEG = 4,  // 反向顶死堵转, 已自动卸力锁存 (VRA回中或右拧即解锁)
 } Dock_2006_State_e;
 
 /* ==================== 电机与消息实例 ==================== */
@@ -251,7 +251,7 @@ static void Dock2006Update(uint32_t now)
 
     const int8_t dir = (gimbal_cmd_recv.gimbal_mode == GIMBAL_ZERO_FORCE) ? 0 : gimbal_cmd_recv.motor2006_dir;
 
-    // 急停或左开关1拨回上档: 停止卸力并自动解除堵转锁存
+    // 急停或VRA旋钮回中: 停止卸力并自动解除堵转锁存
     if (dir == 0)
     {
         DJIMotorStop(gimbal_2006);
