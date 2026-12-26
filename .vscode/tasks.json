@@ -1,0 +1,98 @@
+{
+    // See https://go.microsoft.com/fwlink/?LinkId=733558
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "build task",          // 任务标签
+            "type": "shell",                // 任务类型,在终端中调用 make,所以是shell任务
+            "command": "make -j16",         // 本机为 MSYS2(ucrt64),make 位于 D:\msys64\usr\bin
+            "options": {
+                "cwd": "${workspaceFolder}" // 固定工作目录,避免相对路径失效
+            },
+            "problemMatcher": [],
+            "group": {
+                "kind": "build",
+                "isDefault": false           // 只编译,需要时从 Run Task 里选
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated"
+            }
+        },
+        {
+            "label": "clean rebuild",        // 全量重编: 切换工程路径后用一次, 修正调试信息里的路径
+            "detail": "make clean + make all",
+            "type": "shell",
+            "command": "make rebuild",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [],
+            "group": {
+                "kind": "build",
+                "isDefault": false
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": true
+            }
+        },
+        {
+            "label": "flash dap",            // 一键烧录:先编译,再用 openocd+DAPLink 下载
+            "detail": "编译并用 DAPLink(OpenOCD) 烧录到 STM32F407",
+            "type": "shell",
+            "command": "make download_dap",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "dependsOn": "build task",       // 先跑 build task
+            "dependsOrder": "sequence",      // 严格按顺序执行
+            "problemMatcher": [],
+            "group": {
+                "kind": "build",
+                "isDefault": true            // Ctrl+Shift+B 现在执行本任务(编译+烧录)
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": true
+            }
+        },
+        {
+            "label": "watch flash",          // 保存即编译+烧录(文件监听)
+            "detail": "监听 application/modules/bsp/Src/Inc 的变化, 自动 make 并烧录; 终止任务即停止",
+            "type": "shell",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File .vscode/watch_flash.ps1",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": true
+            }
+        },
+        {
+            "label": "watch build only",     // 保存只编译, 不烧录(更安全)
+            "detail": "监听源码变化, 自动 make, 不烧录",
+            "type": "shell",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File .vscode/watch_flash.ps1 -NoFlash",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": true
+            }
+        }
+        // 说明:
+        // 1. Ctrl+Shift+B 现在是默认构建任务, 会先编译再烧录(flash dap).
+        // 2. 只想编译不烧录: Ctrl+Shift+P -> Tasks: Run Task -> build task.
+        // 3. 自动更新固件: Run Task -> watch flash (保存即编译+烧录), 停止用"终止任务"/Ctrl+C.
+        // 4. J-Link 的下载/日志任务已移除, 需要时执行 make download_jlink 或从 git 历史恢复.
+    ]
+}

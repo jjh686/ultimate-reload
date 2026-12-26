@@ -1,0 +1,19 @@
+{
+    // =====================================================================
+    // 本目录已停用调试
+    //
+    // 原因: 路径含中文(开源). Windows 版 gdb 通过 MI 文本通道(UTF-8)接收 elf 路径,
+    //       但按本地 ANSI 编码打开文件, 中文必然失败, 报:
+    //         Failed to generate gdb commands: ... (undocumented errno -1)
+    //       已实测无效的绕法: set host-charset UTF-8 / set charset UTF-8 /
+    //       set substitute-path(会报 charset conversion failure).
+    //       烧录不受影响, 因为 openocd 通过命令行参数接收路径.
+    //
+    // 调试请使用: D:\basic_framework   (同一份代码, 纯英文路径, 已编译并烧录)
+    //
+    // 确认不再需要本目录后, 关闭 VSCode, 执行:
+    //   cmd /c rmdir /s /q "D:\开源\basic_framework-master\basic_framework-master"
+    // =====================================================================
+    "version": "0.2.0",
+    "configurations": []
+}

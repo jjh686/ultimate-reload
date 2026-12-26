@@ -1,0 +1,11 @@
+{
+    "folders": [
+        {
+            "name": "步兵",
+            "path": "."
+        }
+    ],
+    "settings": {
+        "git.openRepositoryInParentFolders": "always"
+    }
+}
