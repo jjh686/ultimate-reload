@@ -45,14 +45,20 @@ static float pitch_rate_fb;     // Pitch IMU 角速度 (°/s)
 static float yaw_rate_fb;       // Yaw   IMU 角速度 (°/s)
 
 static float pitch_voltage_ff;  // Pitch 电压前馈 (重力补偿 counts)
+static float pitch_speed_ff;    // Pitch 速度环前馈 (°/s, 目标角速度前馈提升遥控跟手度)
 static float yaw_speed_ff;      // Yaw 速度环前馈 (°/s, 底盘旋转自稳补偿)
 static float yaw_voltage_ff;    // Yaw 电压前馈 (BEMF 反电动势补偿 counts)
 
 static float last_offset = 0.0f;
+static float last_pitch_ref = 0.0f;
+static uint8_t pitch_ref_inited = 0;
 static uint32_t gimbal_dt_cnt = 0;
 
-/* Pitch 空载<->重载过渡系数: 0.0=纯空载, 1.0=纯重载 (当前默认带载上电, 初值置 1.0) */
-static float pitch_load_alpha = 1.0f;
+/* Pitch 空载<->重载过渡系数: 0.0=纯空载, 1.0=纯重载 */
+static float pitch_load_alpha = 0.0f;
+/* Pitch 重力前馈专用 1.3Hz 低通实测角(既不因 ref 跳变反推, 又能将 14Hz 结构模态衰减 10 倍) */
+static float pitch_ff_angle_lpf = 0.0f;
+static uint8_t pitch_ff_lpf_inited = 0;
 
 /* 结合 M2006 堵转检测与行程标定状态 */
 static Dock_2006_State_e dock_state = DOCK_IDLE;
@@ -72,14 +78,16 @@ volatile float dbg_yaw_smaxout   = 10000.0f; // 电压限幅 (稳后可逐步放
 volatile float dbg_yaw_ff_gain   = 0.0f;     // 底盘跟随角速度前馈系数 (初测置0, 稳后可试 0.6~0.8)
 volatile float dbg_yaw_bemf_ff   = 0.0f;     // 反电动势电压前馈 (counts / (°/s), 稳后可参考哨兵标定)
 
-/* Pitch 空载 / 重载双参数集 (电压模式 0x1FF, 重载已实测定版, 空载保持保守初值待拆载后标定) */
-volatile uint8_t dbg_pitch_load_mode = 1;    // 0=空载(未结合发射机构), 1=重载(已结合42mm发射机构, 当前默认)
+/* Pitch 空载 / 重载双参数集 (电压模式 0x1FF, 空载与重载均已实测定版, 支持纯软件自动判载无缝切换) */
+volatile uint8_t dbg_pitch_auto_load = 1;    // 1=自动识别空载/重载并平滑切换, 0=手动锁死 dbg_pitch_load_mode
+volatile uint8_t dbg_pitch_load_mode = 0;    // 0=空载(未结合发射机构), 1=重载(已结合42mm发射机构)
+volatile float   dbg_pitch_vff_gain  = 0.85f;// Pitch 目标速度前馈系数(提升遥控跟手响应, 0~1.2)
 volatile float   dbg_bus_voltage_v   = 24.0f;// 母线电压(V), 供重力前馈归一化 (后续可接入裁判/超电电压)
 volatile PitchProfile_s dbg_pitch_empty = {
-    .angle_kp     = 5.0f,
+    .angle_kp     = 12.0f,
     .speed_kp     = 20.0f,
-    .speed_ki     = 15.0f,
-    .speed_maxout = 12000.0f,
+    .speed_ki     = 60.0f,
+    .speed_maxout = 18000.0f,
     .ff_cos       = PITCH_FF_EMPTY_COS,
     .ff_sin       = PITCH_FF_EMPTY_SIN,
 };
@@ -106,6 +114,7 @@ volatile int16_t  dbg_yaw_cur;
 volatile uint8_t  dbg_yaw_temp;
 
 volatile uint8_t  dbg_pitch_online;
+volatile uint8_t  dbg_pitch_ecd_fault; // 1=编码器离开连杆正面安全窗[5850,6800], 已自动卸力防翻死点飞车
 volatile uint16_t dbg_pitch_ecd;
 volatile float    dbg_pitch_ref, dbg_pitch_fb, dbg_pitch_err, dbg_pitch_spd_fb;
 volatile float    dbg_pitch_ff, dbg_pitch_out, dbg_pitch_load_alpha;
@@ -132,6 +141,130 @@ static void ClearMotorPids(DJIMotorInstance *motor)
     PIDClear(&motor->motor_controller.angle_PID);
     PIDClear(&motor->motor_controller.speed_PID);
     PIDClear(&motor->motor_controller.current_PID);
+}
+
+/**
+ * @brief 自动识别 Pitch 空载 / 重载状态 (零额外硬件、不占遥控开关)
+ *        原理: 空载偏后重需正电压(+600~+5600), 重载偏前重需负电压(-1600~-7700), 两者符号相反且差距大.
+ *        规则A: 慢速稳态(fb<=4°)比较实际输出与两模型中值, 连续 0.35s 偏向另一侧即切档;
+ *        规则B: 若开机/切换瞬间猜反导致拉不动(|err|>2° 且积分朝反向顶过 2500), 连续 0.25s 立即快切.
+ */
+static void PitchAutoLoadDetect(float dt, uint8_t active_ok)
+{
+    static float steady_confirm_s  = 0.0f;
+    static float stuck_confirm_s   = 0.0f;
+    static float switch_cooldown_s = 0.0f;
+
+    if (!dbg_pitch_auto_load || !active_ok)
+    {
+        steady_confirm_s = 0.0f;
+        stuck_confirm_s  = 0.0f;
+        return;
+    }
+
+    if (switch_cooldown_s > 0.0f)
+    {
+        switch_cooldown_s -= dt;
+        steady_confirm_s = 0.0f;
+        stuck_confirm_s  = 0.0f;
+        return;
+    }
+
+    float v_bus = dbg_bus_voltage_v;
+    LIMIT_MIN_MAX(v_bus, 18.0f, 28.0f);
+    const float u_24    = (pitch_motor->motor_controller.speed_PID.Output + pitch_voltage_ff) * (v_bus / 24.0f);
+    const float iout    = pitch_motor->motor_controller.speed_PID.Iout;
+    const float err     = gimbal_cmd_recv.pitch - pitch_angle_fb;
+    const float abs_spd = fabsf(pitch_rate_fb);
+
+    // 规则 B: 模式猜反/脱手拆装导致积分反向顶高 -> 0.25s 快速纠偏切档 (增加总输出方向门控彻底防误切)
+    if (dbg_pitch_load_mode != 0u)
+    {
+        if (abs_spd < 8.0f && u_24 > -2600.0f &&
+            ((err > 2.0f && iout > 2500.0f) || (err > 0.8f && iout > 4500.0f)))
+        {
+            stuck_confirm_s += dt;
+            if (stuck_confirm_s >= 0.25f)
+            {
+                dbg_pitch_load_mode = 0u;
+                switch_cooldown_s   = 0.8f;
+                stuck_confirm_s     = 0.0f;
+                steady_confirm_s    = 0.0f;
+                return;
+            }
+        }
+        else
+        {
+            stuck_confirm_s = 0.0f;
+        }
+    }
+    else
+    {
+        if (abs_spd < 8.0f && u_24 < 0.0f &&
+            ((err < -2.0f && iout < -2500.0f) || (err < -0.8f && iout < -4500.0f)))
+        {
+            stuck_confirm_s += dt;
+            if (stuck_confirm_s >= 0.25f)
+            {
+                dbg_pitch_load_mode = 1u;
+                switch_cooldown_s   = 0.8f;
+                stuck_confirm_s     = 0.0f;
+                steady_confirm_s    = 0.0f;
+                return;
+            }
+        }
+        else
+        {
+            stuck_confirm_s = 0.0f;
+        }
+    }
+
+    // 规则 A: 慢速稳态(fb <= 4°, 此区间空/重载力矩差 3800~13300) -> 0.35s 平滑切档
+    if (abs_spd < 12.0f && fabsf(err) < 4.0f && pitch_angle_fb <= 4.0f)
+    {
+        const float rad      = pitch_angle_fb * DEGREE_2_RAD;
+        const float c        = arm_cos_f32(rad);
+        const float s        = arm_sin_f32(rad);
+        const float u_empty  = dbg_pitch_empty.ff_cos  * c + dbg_pitch_empty.ff_sin  * s;
+        const float u_loaded = dbg_pitch_loaded.ff_cos * c + dbg_pitch_loaded.ff_sin * s;
+        const float gap      = u_empty - u_loaded;
+        if (gap > 2000.0f)
+        {
+            const float u_mid = 0.5f * (u_empty + u_loaded);
+            float margin      = 0.20f * gap;
+            if (margin < 600.0f)
+                margin = 600.0f;
+
+            if (dbg_pitch_load_mode != 0u && u_24 > (u_mid + margin))
+            {
+                steady_confirm_s += dt;
+                if (steady_confirm_s >= 0.35f)
+                {
+                    dbg_pitch_load_mode = 0u;
+                    switch_cooldown_s   = 0.8f;
+                    steady_confirm_s    = 0.0f;
+                }
+            }
+            else if (dbg_pitch_load_mode == 0u && u_24 < (u_mid - margin))
+            {
+                steady_confirm_s += dt;
+                if (steady_confirm_s >= 0.35f)
+                {
+                    dbg_pitch_load_mode = 1u;
+                    switch_cooldown_s   = 0.8f;
+                    steady_confirm_s    = 0.0f;
+                }
+            }
+            else
+            {
+                steady_confirm_s = 0.0f;
+            }
+        }
+    }
+    else
+    {
+        steady_confirm_s = 0.0f;
+    }
 }
 
 /**
@@ -196,16 +329,42 @@ static void GimbalUpdateParamsAndFF(float dt, uint8_t active)
 
     if (!active)
     {
-        pitch_voltage_ff = 0.0f;
-        yaw_speed_ff     = 0.0f;
-        yaw_voltage_ff   = 0.0f;
+        pitch_ff_angle_lpf  = pitch_angle_fb;
+        pitch_ff_lpf_inited = 1;
+        last_pitch_ref      = gimbal_cmd_recv.pitch;
+        pitch_ref_inited    = 1;
+        pitch_speed_ff      = 0.0f;
+        pitch_voltage_ff    = 0.0f;
+        yaw_speed_ff        = 0.0f;
+        yaw_voltage_ff      = 0.0f;
         return;
     }
 
-    // 4. Pitch 重力前馈 (电压模式 counts, 按目标角开环计算避免 ff_sin 引入正反馈, 并按 24V 母线电压归一化)
+    // 4. Pitch 目标角速度前馈 (°/s, 提升遥控跟手度, 消除起步滞后)
+    float d_pitch_ref_dt = 0.0f;
+    if (pitch_ref_inited)
+        d_pitch_ref_dt = (gimbal_cmd_recv.pitch - last_pitch_ref) / dt;
+    last_pitch_ref   = gimbal_cmd_recv.pitch;
+    pitch_ref_inited = 1;
+    float p_vff_gain = dbg_pitch_vff_gain;
+    LIMIT_MIN_MAX(p_vff_gain, 0.0f, 1.5f);
+    pitch_speed_ff = p_vff_gain * d_pitch_ref_dt;
+    LIMIT_MIN_MAX(pitch_speed_ff, -100.0f, 100.0f);
+
+    // 5. Pitch 重力前馈 (电压模式 counts, 用 4Hz 低通实测角计算: 兼顾快速跟随与 14Hz 共振衰减)
+    if (!pitch_ff_lpf_inited)
+    {
+        pitch_ff_angle_lpf  = pitch_angle_fb;
+        pitch_ff_lpf_inited = 1;
+    }
+    else
+    {
+        const float lpf_alpha = dt / (0.04f + dt);
+        pitch_ff_angle_lpf += lpf_alpha * (pitch_angle_fb - pitch_ff_angle_lpf);
+    }
     float v_bus = dbg_bus_voltage_v;
     LIMIT_MIN_MAX(v_bus, 18.0f, 28.0f);
-    float p_rad = gimbal_cmd_recv.pitch * DEGREE_2_RAD;
+    float p_rad = pitch_ff_angle_lpf * DEGREE_2_RAD;
     pitch_voltage_ff = (ff_cos * arm_cos_f32(p_rad) + ff_sin * arm_sin_f32(p_rad)) * (24.0f / v_bus);
     LIMIT_MIN_MAX(pitch_voltage_ff, -12000.0f, 12000.0f);
 
@@ -393,18 +552,19 @@ void GimbalInit()
                 .DeadBand = 0.2f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 100.0f,
-                .MaxOut = 80.0f, // 限速 80 °/s (满行程约 0.4s), 放宽限位后防止过冲撞机械硬限位
+                .MaxOut = 110.0f, // 限速 110 °/s (> 摇杆满杆 79 °/s), 保证跟手不拖尾
             },
             .speed_PID = {
                 .Kp = 24.0f,
                 .Ki = 100.0f,
                 .Kd = 0.0f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 4000.0f,
+                .IntegralLimit = 6000.0f,
                 .MaxOut = 18000.0f,
             },
             .other_angle_feedback_ptr = &gimba_IMU_data->Pitch, // 1kHz 实时 Pitch 角度(°)
             .other_speed_feedback_ptr = &INS_GyroDeg[X],        // 1kHz 实时 Pitch 角速度(°/s), 彻底消除 5ms 滞后震荡
+            .speed_feedforward_ptr    = &pitch_speed_ff,        // 目标角速度前馈, 显著提升遥控跟手度
             .current_feedforward_ptr  = &pitch_voltage_ff,      // 电压模式重力补偿前馈
         },
         .controller_setting_init_config = {
@@ -414,7 +574,7 @@ void GimbalInit()
             .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
             .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
             .feedback_reverse_flag = FEEDBACK_DIRECTION_REVERSE, // 实测 Pitch 电机输出力矩与 IMU 正方向相反, 需反转输出电压
-            .feedforward_flag = CURRENT_FEEDFORWARD,
+            .feedforward_flag = CURRENT_AND_SPEED_FEEDFORWARD,
         },
         .motor_type = GM6020,
     };
@@ -491,8 +651,20 @@ void GimbalTask()
     pitch_rate_fb  = INS_GyroDeg[X];
     yaw_rate_fb    = INS_GyroDeg[Z];
 
+    const uint8_t  pitch_online = DaemonIsOnline(pitch_motor->daemon);
+    const uint16_t pitch_ecd    = pitch_motor->measure.ecd;
+    const uint8_t  pitch_ecd_ok = (!pitch_online) ||
+                                  (pitch_ecd >= PITCH_ECD_SAFE_MIN && pitch_ecd <= PITCH_ECD_SAFE_MAX);
+    dbg_pitch_ecd_fault = (pitch_online && !pitch_ecd_ok) ? 1u : 0u;
+
     const uint8_t gimbal_active = (gimbal_cmd_recv.gimbal_mode != GIMBAL_ZERO_FORCE);
+    PitchAutoLoadDetect(dt, (uint8_t)(gimbal_active && pitch_online && pitch_ecd_ok));
     GimbalUpdateParamsAndFF(dt, gimbal_active);
+    if (!pitch_ecd_ok)
+    {
+        pitch_speed_ff   = 0.0f;
+        pitch_voltage_ff = 0.0f;
+    }
 
     switch (gimbal_cmd_recv.gimbal_mode)
     {
@@ -505,13 +677,21 @@ void GimbalTask()
     case GIMBAL_GYRO_MODE:
     case GIMBAL_FREE_MODE:
         DJIMotorEnable(yaw_motor);
-        DJIMotorEnable(pitch_motor);
         DJIMotorChangeFeed(yaw_motor, ANGLE_LOOP, OTHER_FEED);
         DJIMotorChangeFeed(yaw_motor, SPEED_LOOP, OTHER_FEED);
-        DJIMotorChangeFeed(pitch_motor, ANGLE_LOOP, OTHER_FEED);
-        DJIMotorChangeFeed(pitch_motor, SPEED_LOOP, OTHER_FEED);
         DJIMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw);
-        DJIMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch);
+        if (pitch_ecd_ok)
+        {
+            DJIMotorEnable(pitch_motor);
+            DJIMotorChangeFeed(pitch_motor, ANGLE_LOOP, OTHER_FEED);
+            DJIMotorChangeFeed(pitch_motor, SPEED_LOOP, OTHER_FEED);
+            DJIMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch);
+        }
+        else
+        {
+            DJIMotorStop(pitch_motor);
+            ClearMotorPids(pitch_motor);
+        }
         break;
     default:
         DJIMotorStop(yaw_motor);

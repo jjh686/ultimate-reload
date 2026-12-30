@@ -54,9 +54,11 @@
 // 云台参数
 #define YAW_CHASSIS_ALIGN_ECD 3350  // 云台和底盘对齐指向相同方向时的电机编码器值,若对云台有机械改动需要修改
 #define YAW_ECD_GREATER_THAN_4096 0 // ALIGN_ECD值是否大于4096,是为1,否为0;用于计算云台偏转角度
-#define PITCH_HORIZON_ECD 6241      // 云台处于水平位置(0°)时实测编码器值,若对云台有机械改动需要修改
-#define PITCH_MAX_ANGLE 9.5f          // 云台竖直方向最大角度(低头硬限位 +10.9°, 留约 1.4° 余量)
-#define PITCH_MIN_ANGLE -20.5f        // 云台竖直方向最小角度(抬头硬限位 -22.2°, 留约 1.7° 余量)
+#define PITCH_HORIZON_ECD 6241      // 云台处于水平位置(0°)时实测编码器值(正面工作区),若对云台有机械改动需要修改
+#define PITCH_ECD_SAFE_MIN 5720u    // 连杆正面安全编码器下限(下死点约5450, 低头过冲约5850, 留250+格安全距离防翻死点且不误触发)
+#define PITCH_ECD_SAFE_MAX 6800u    // 连杆正面安全编码器上限(抬头-21°约6570, 越界自动卸力)
+#define PITCH_MAX_ANGLE 8.0f        // 云台竖直方向最大角度(低头下死点约 +11.15°, 留 3.1° 缓冲防连杆翻过死点)
+#define PITCH_MIN_ANGLE -20.5f      // 云台竖直方向最小角度(抬头硬限位 -22.2°, 留约 1.7° 余量)
 #define PITCH_GRAVITY_FF_COEF 2950.0f          //pitch 重力前馈
 #define ONE_BULLET_DELTA_ANGLE 36    // 发射一发弹丸拨盘转动的距离,由机械设计图纸给出
 #define REDUCTION_RATIO_LOADER 36.0f // 2006拨盘电机的减速比,英雄需要修改为3508的19.0f
@@ -71,8 +73,8 @@
 
 // 重装 Pitch 空载/重载双重力前馈参数 (电压 counts)
 // 公式: u_ff = (ff_cos * cos(pitch_ref) + ff_sin * sin(pitch_ref)) * (24.0f / V_bus)
-#define PITCH_FF_EMPTY_COS      0.0f     // 空载(未挂载42mm发射机构) cos项(拆下发射机构后标定填入)
-#define PITCH_FF_EMPTY_SIN      0.0f     // 空载 sin项(拆下发射机构后标定填入)
+#define PITCH_FF_EMPTY_COS      1800.0f  // 空载(未挂载42mm发射机构) cos项(上下迟滞中值精修, 防抬头积分偏负)
+#define PITCH_FF_EMPTY_SIN      -6500.0f // 空载 sin项(精修: -20.5°给+3962, +8°给+877)
 #define PITCH_FF_LOADED_COS     -3400.0f // 重载(已挂载42mm发射机构) cos项(95s满杆测试精修拟合)
 #define PITCH_FF_LOADED_SIN     12800.0f // 重载(已挂载42mm发射机构) sin项(95s满杆测试精修拟合)
 #define PITCH_LOAD_BLEND_S      0.4f    // 空载<->重载参数平滑过渡时间 (s)
