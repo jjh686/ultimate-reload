@@ -40,9 +40,5 @@
         "bsp_log.h": "c"
     },
     "emberprobe.sampleFrequencyHz": 100,
-    "C_Cpp.errorSquiggles": "disabled",
-    "memory-view.trackDebuggers": [
-        "ozone"
-    ],
-    "orbit.defaultProgram": "d:\\STM32project\\RM\\changing\\终极重装\\终极重装\\build\\basic_framework.elf"
+    "C_Cpp.errorSquiggles": "disabled"
 }

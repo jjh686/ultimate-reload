@@ -289,14 +289,6 @@ void DJIMotorControl()
         if (motor_setting->feedback_reverse_flag == FEEDBACK_DIRECTION_REVERSE)
             pid_ref *= -1;
 
-        // 输出防溢出限幅, 避免 PID + 前馈叠加超过电调范围或造成 int16_t 截断翻转
-        if (motor->motor_type == GM6020)
-            LIMIT_MIN_MAX(pid_ref, -25000.0f, 25000.0f);
-        else if (motor->motor_type == M2006)
-            LIMIT_MIN_MAX(pid_ref, -10000.0f, 10000.0f);
-        else if (motor->motor_type == M3508)
-            LIMIT_MIN_MAX(pid_ref, -16384.0f, 16384.0f);
-
         // 获取最终输出
         set = (int16_t)pid_ref;
 

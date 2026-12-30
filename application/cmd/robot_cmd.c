@@ -19,13 +19,12 @@
 #define PTICH_HORIZON_ANGLE (PITCH_HORIZON_ECD * ECD_ANGLE_COEF_DJI) // pitch水平时电机的角度,0-360
 
 /* ------------------- FS遥控器(SBUS)控制映射 -------------------
- * 摇杆:   左水平(CH4)->云台yaw    左竖直(CH3)->云台pitch
- *         右水平(CH1)->底盘vy     右竖直(CH2)->底盘vx
- * 旋钮 VRA (CH5, knob_l): 左拧=结合2006反转  居中=停止/解锁堵转  右拧=结合2006正转 (上电/急停后需先回中解锁)
- * 左开关1 switch_left_1 (CH7): 上=视觉辅助  下=纯手动
- * 左开关2 switch_left_2 (CH8): 上=连发      中=停发  下=单发
- * 右开关1 switch_right_1(CH9, SWC三档): 上=急停零力  中=自由平移  下=小陀螺
- * 右开关2 switch_right_2(CH10): 上=摩擦轮开  中/下=摩擦轮关
+ * 摇杆:   左水平->云台yaw   左竖直->云台pitch
+ *         右水平->底盘vx    右竖直->底盘vy
+ * 左开关1 switch_left_1: 上/下=纯手动   中=视觉辅助(丢目标时摇杆接管)
+ * 左开关2 switch_left_2: 上=连发        中=停发   下=单发
+ * 右开关1 switch_right_1: 下=底盘跟随   中=底盘分离   上=弹舱开
+ * 右开关2 switch_right_2: 上=摩擦轮开   中=摩擦轮关   下=急停(拨回上/中恢复)
  * 说明: 各开关所在通道由接收机/发射机决定,若与实物不符请修改这里或remote_control.c的解析
  * ------------------------------------------------------------ */
 
@@ -51,10 +50,6 @@ static Publisher_t *gimbal_cmd_pub;            // 云台控制消息发布者
 static Subscriber_t *gimbal_feed_sub;          // 云台反馈信息订阅者
 static Gimbal_Ctrl_Cmd_s gimbal_cmd_send;      // 传递给云台的控制信息
 static Gimbal_Upload_Data_s gimbal_fetch_data; // 从云台获取的反馈信息
-static uint8_t gimbal_pose_synced = 0;         // 上电首次收到云台IMU后再允许闭环,防止启动甩头
-static uint8_t dock_knob_armed = 0;            // VRA旋钮安全上膛标志: 上电/急停后需先拧回中间死区才允许动2006
-volatile int16_t dbg_vra_knob = 0;             // EmberProbe观测: CH5 VRA旋钮解析值(左≈0 / 中≈768 / 右≈1567)
-volatile uint8_t dbg_dock_knob_armed = 0;      // EmberProbe观测: 1=VRA已回中上膛, 0=待回中解锁
 
 static Publisher_t *shoot_cmd_pub;           // 发射控制消息发布者
 static Subscriber_t *shoot_feed_sub;         // 发射反馈信息订阅者
@@ -270,13 +265,10 @@ void RobotCMDInit()
         },
         .recv_data_len = sizeof(Chassis_Upload_Data_s),
         .send_data_len = sizeof(Chassis_Ctrl_Cmd_s),
-        .daemon_count = 100, // 1s 未收到帧判定双板通信离线
     };
     cmd_can_comm = CANCommInit(&comm_conf);
 #endif // GIMBAL_BOARD
     gimbal_cmd_send.pitch = 0;
-    gimbal_pose_synced = 0;
-    dock_knob_armed = 0;
 
     JamReset(HAL_GetTick());
     robot_state = ROBOT_READY; // 启动时机器人进入工作模式,后续加入所有应用初始化完成之后再进入
@@ -392,38 +384,13 @@ static void RemoteControlSet()
     }
     last_chassis_state = chassis_cmd_send.chassis_mode;
 
-    // 云台侧结合 M2006: 由 FS-i6X 通道5 (VRA旋钮, knob_l) 控制
-    // 范围约 0(左到底) ~ 768(居中) ~ 1567(右到底); 上电/急停后需先拧回中间停区一次再允许动作, 防误触
-    {
-        const int16_t vra = rc_data[TEMP].rc.knob_l;
-        const uint8_t vra_in_center = (vra >= DOCK_VRA_NEG_TH && vra <= DOCK_VRA_POS_TH);
-        dbg_vra_knob = vra;
-
-        if (gimbal_cmd_send.gimbal_mode == GIMBAL_ZERO_FORCE || robot_state == ROBOT_STOP)
-        {
-            dock_knob_armed = 0;
-            gimbal_cmd_send.motor2006_dir = 0;
-        }
-        else if (!dock_knob_armed)
-        {
-            gimbal_cmd_send.motor2006_dir = 0;
-            if (vra_in_center)
-                dock_knob_armed = 1;
-        }
-        else if (vra > DOCK_VRA_POS_TH)
-        {
-            gimbal_cmd_send.motor2006_dir = 1;  // VRA 右拧: 正转
-        }
-        else if (vra < DOCK_VRA_NEG_TH)
-        {
-            gimbal_cmd_send.motor2006_dir = -1; // VRA 左拧: 反转
-        }
-        else
-        {
-            gimbal_cmd_send.motor2006_dir = 0;  // VRA 居中死区: 停止并解除堵转锁存
-        }
-        dbg_dock_knob_armed = dock_knob_armed;
-    }
+    // 云台侧 M2006: 左开关1 上=停止, 中=顺时针转, 下=逆时针转
+    if (fs_switch_is_up(rc_data[TEMP].rc.switch_left_1))
+        gimbal_cmd_send.motor2006_dir = 0;
+    else if (fs_switch_is_mid(rc_data[TEMP].rc.switch_left_1))
+        gimbal_cmd_send.motor2006_dir = 1;   // 顺时针
+    else
+        gimbal_cmd_send.motor2006_dir = -1;  // 逆时针
 
     /* 停止档/急停: 目标角跟随当前姿态, 不累加摇杆输入
      * 本函数每 5ms 无条件执行, 若未使能时仍然执行 yaw += 摇杆,
@@ -431,12 +398,10 @@ static void RemoteControlSet()
      * 这里把 yaw/pitch 同步成 IMU 当前姿态并跳过累加, 切档瞬间不会跳.
      * 必须同时判断 robot_state: EmergencyHandler() 是在本函数之后才把模式改成零力的,
      * 只看 gimbal_mode 会漏掉急停期间. */
-    if (gimbal_cmd_send.gimbal_mode == GIMBAL_ZERO_FORCE || robot_state == ROBOT_STOP || !gimbal_pose_synced)
+    if (gimbal_cmd_send.gimbal_mode == GIMBAL_ZERO_FORCE || robot_state == ROBOT_STOP)
     {
         gimbal_cmd_send.yaw   = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle;
         gimbal_cmd_send.pitch = gimbal_fetch_data.gimbal_imu_data.Pitch;
-        if (!gimbal_pose_synced)
-            gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
         chassis_cmd_send.vx = 0; // 停止档底盘也不输出速度
         chassis_cmd_send.vy = 0;
     }
@@ -739,12 +704,7 @@ void RobotCMDTask()
     chassis_fetch_data = *(Chassis_Upload_Data_s *)CANCommGet(cmd_can_comm);
 #endif // GIMBAL_BOARD
     const uint8_t shoot_feedback_updated = SubGetMessage(shoot_feed_sub, &shoot_fetch_data);
-    if (SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data) && !gimbal_pose_synced)
-    {
-        gimbal_cmd_send.yaw   = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle;
-        gimbal_cmd_send.pitch = gimbal_fetch_data.gimbal_imu_data.Pitch;
-        gimbal_pose_synced = 1;
-    }
+    SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data);
 
     // 根据gimbal的反馈值计算云台和底盘正方向的夹角,不需要传参,通过static私有变量完成
     CalcOffsetAngle();

@@ -115,7 +115,7 @@ static void CANSendFIFOTransmit(CAN_Send_FIFO_s *CAN_Send_FIFO){
     
     // 将消息填入至邮箱中
     if(HAL_CAN_AddTxMessage(CAN_Send_FIFO->queue[CAN_Send_FIFO->front_idx].can_instance->can_handle, &temp_txconf, CAN_Send_FIFO->queue[CAN_Send_FIFO->front_idx].data_buff, &CAN_Send_FIFO->queue[CAN_Send_FIFO->front_idx].can_instance->tx_mailbox) != HAL_OK){
-        __set_BASEPRI(saved_baspri);// 临界区结束，开启中断
+        __set_BASEPRI(saved_baspri);// 临界区结束,开启中断
         return; // 发送失败,邮箱满了,等待下一次发送机会
     }
 

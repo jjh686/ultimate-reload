@@ -22,7 +22,7 @@ DaemonInstance *DaemonRegister(Daemon_Init_Config_s *config)
     //        时会把 temp_count 覆盖成 0, 导致 DaemonTask 每个 tick 都判定离线并调用离线回调.
     //        CANComm 的离线回调会清空接收状态, 使多帧消息永远拼不完整(双板通信彻底失效).
     //        这里改用上面已经做过默认值处理的 reload_count.
-    instance->temp_count = instance->reload_count;
+    instance->temp_count = config->reload_count;
     daemon_instances[idx++] = instance;
     return instance;
 }
