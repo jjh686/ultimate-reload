@@ -84,9 +84,9 @@ volatile PitchProfile_s dbg_pitch_empty = {
     .ff_sin       = PITCH_FF_EMPTY_SIN,
 };
 volatile PitchProfile_s dbg_pitch_loaded = {
-    .angle_kp     = 6.0f,
+    .angle_kp     = 12.0f,
     .speed_kp     = 24.0f,
-    .speed_ki     = 30.0f,
+    .speed_ki     = 100.0f,
     .speed_maxout = 18000.0f,
     .ff_cos       = PITCH_FF_LOADED_COS,
     .ff_sin       = PITCH_FF_LOADED_SIN,
@@ -387,17 +387,17 @@ void GimbalInit()
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 6.0f,
+                .Kp = 12.0f,
                 .Ki = 0.0f,
                 .Kd = 0.0f,
                 .DeadBand = 0.2f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 100.0f,
-                .MaxOut = 200.0f, // 初测限速 200 °/s, 防重装 Pitch 猛甩
+                .MaxOut = 80.0f, // 限速 80 °/s (满行程约 0.4s), 放宽限位后防止过冲撞机械硬限位
             },
             .speed_PID = {
                 .Kp = 24.0f,
-                .Ki = 30.0f,
+                .Ki = 100.0f,
                 .Kd = 0.0f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 4000.0f,
