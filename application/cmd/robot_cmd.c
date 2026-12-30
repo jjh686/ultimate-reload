@@ -453,9 +453,9 @@ static void RemoteControlSet()
         //        改成"非视觉档 || 视觉丢目标"才与注释语义一致.
         if (!fs_switch_is_up(rc_data[TEMP].rc.switch_left_1) || vision_recv_data->target_state == NO_TARGET)
         { // 按照摇杆的输出大小进行角度增量,增益系数需调整
-            // [修改] 摇杆向右时 yaw 目标应减小, 否则云台反向转
+            // [修改] 摇杆向右时 yaw 目标应减小; 实测抬头为负/低头为正, 上推左摇杆(rocker_l1>0)抬头应减小 pitch
             gimbal_cmd_send.yaw -= 0.002f * (float)rc_data[TEMP].rc.rocker_l_;
-            gimbal_cmd_send.pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_l1;
+            gimbal_cmd_send.pitch -= 0.001f * (float)rc_data[TEMP].rc.rocker_l1;
         }
         // 云台软件限位
         LIMIT_MIN_MAX(gimbal_cmd_send.pitch, (float)PITCH_MIN_ANGLE, (float)PITCH_MAX_ANGLE);

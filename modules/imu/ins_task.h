@@ -78,6 +78,8 @@ typedef struct
     float Roll;
 } IMU_Param_t;
 
+extern float INS_GyroDeg[3]; // 1kHz实时陀螺仪角速度(°/s), 供1kHz电机速度内环直接读取
+
 /**
  * @brief 初始化惯导解算系统
  *

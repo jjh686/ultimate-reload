@@ -23,6 +23,7 @@
 static INS_t INS;
 static IMU_Param_t IMU_Param;
 static PIDInstance TempCtrl = {0};
+float INS_GyroDeg[3] = {0.0f}; // 1kHz实时角速度(°/s), 供电机速度内环零滞后读取
 
 const float xb[3] = {1, 0, 0};
 const float yb[3] = {0, 1, 0};
@@ -138,6 +139,11 @@ void INS_Task(void)
 
         // demo function,用于修正安装误差,可以不管,本demo暂时没用
         IMU_Param_Correction(&IMU_Param, INS.Gyro, INS.Accel);
+
+        // 1kHz 同步输出 °/s 角速度, 避免云台 1kHz 速度内环读到 200Hz GimbalTask 滞后副本
+        INS_GyroDeg[X] = INS.Gyro[X] * RAD_2_DEGREE;
+        INS_GyroDeg[Y] = INS.Gyro[Y] * RAD_2_DEGREE;
+        INS_GyroDeg[Z] = INS.Gyro[Z] * RAD_2_DEGREE;
 
         // 计算重力加速度矢量和b系的XY两轴的夹角,可用作功能扩展,本demo暂时没用
         // INS.atanxz = -atan2f(INS.Accel[X], INS.Accel[Z]) * 180 / PI;

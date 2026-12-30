@@ -51,8 +51,8 @@ static float yaw_voltage_ff;    // Yaw 电压前馈 (BEMF 反电动势补偿 cou
 static float last_offset = 0.0f;
 static uint32_t gimbal_dt_cnt = 0;
 
-/* Pitch 空载<->重载过渡系数: 0.0=纯空载, 1.0=纯重载 */
-static float pitch_load_alpha = 0.0f;
+/* Pitch 空载<->重载过渡系数: 0.0=纯空载, 1.0=纯重载 (当前默认带载上电, 初值置 1.0) */
+static float pitch_load_alpha = 1.0f;
 
 /* 结合 M2006 堵转检测与行程标定状态 */
 static Dock_2006_State_e dock_state = DOCK_IDLE;
@@ -72,22 +72,22 @@ volatile float dbg_yaw_smaxout   = 10000.0f; // 电压限幅 (稳后可逐步放
 volatile float dbg_yaw_ff_gain   = 0.0f;     // 底盘跟随角速度前馈系数 (初测置0, 稳后可试 0.6~0.8)
 volatile float dbg_yaw_bemf_ff   = 0.0f;     // 反电动势电压前馈 (counts / (°/s), 稳后可参考哨兵标定)
 
-/* Pitch 空载 / 重载双参数集 (电压模式 0x1FF, 首次上电默认前馈=0, 确认方向再标定) */
-volatile uint8_t dbg_pitch_load_mode = 0;    // 0=空载(未结合发射机构), 1=重载(已结合42mm发射机构)
+/* Pitch 空载 / 重载双参数集 (电压模式 0x1FF, 重载已实测定版, 空载保持保守初值待拆载后标定) */
+volatile uint8_t dbg_pitch_load_mode = 1;    // 0=空载(未结合发射机构), 1=重载(已结合42mm发射机构, 当前默认)
 volatile float   dbg_bus_voltage_v   = 24.0f;// 母线电压(V), 供重力前馈归一化 (后续可接入裁判/超电电压)
 volatile PitchProfile_s dbg_pitch_empty = {
-    .angle_kp     = 4.0f,
+    .angle_kp     = 5.0f,
     .speed_kp     = 20.0f,
-    .speed_ki     = 0.0f,
-    .speed_maxout = 10000.0f,
+    .speed_ki     = 15.0f,
+    .speed_maxout = 12000.0f,
     .ff_cos       = PITCH_FF_EMPTY_COS,
     .ff_sin       = PITCH_FF_EMPTY_SIN,
 };
 volatile PitchProfile_s dbg_pitch_loaded = {
-    .angle_kp     = 5.0f,
-    .speed_kp     = 30.0f,
-    .speed_ki     = 0.0f,
-    .speed_maxout = 16000.0f,
+    .angle_kp     = 6.0f,
+    .speed_kp     = 24.0f,
+    .speed_ki     = 30.0f,
+    .speed_maxout = 18000.0f,
     .ff_cos       = PITCH_FF_LOADED_COS,
     .ff_sin       = PITCH_FF_LOADED_SIN,
 };
@@ -202,10 +202,10 @@ static void GimbalUpdateParamsAndFF(float dt, uint8_t active)
         return;
     }
 
-    // 4. Pitch 重力前馈 (电压模式 counts, 按 24V 母线电压归一化)
+    // 4. Pitch 重力前馈 (电压模式 counts, 按目标角开环计算避免 ff_sin 引入正反馈, 并按 24V 母线电压归一化)
     float v_bus = dbg_bus_voltage_v;
     LIMIT_MIN_MAX(v_bus, 18.0f, 28.0f);
-    float p_rad = pitch_angle_fb * DEGREE_2_RAD;
+    float p_rad = gimbal_cmd_recv.pitch * DEGREE_2_RAD;
     pitch_voltage_ff = (ff_cos * arm_cos_f32(p_rad) + ff_sin * arm_sin_f32(p_rad)) * (24.0f / v_bus);
     LIMIT_MIN_MAX(pitch_voltage_ff, -12000.0f, 12000.0f);
 
@@ -364,7 +364,7 @@ void GimbalInit()
                 .MaxOut = 10000.0f,
             },
             .other_angle_feedback_ptr = &gimba_IMU_data->YawTotalAngle,
-            .other_speed_feedback_ptr = &yaw_rate_fb,
+            .other_speed_feedback_ptr = &INS_GyroDeg[Z], // 1kHz 实时角速度(°/s), 消除 200Hz 反馈滞后
             .speed_feedforward_ptr    = &yaw_speed_ff,   // 修复原工程误填 current_feedforward_ptr 导致的空指针解引用
             .current_feedforward_ptr  = &yaw_voltage_ff, // 电压模式 BEMF 前馈
         },
@@ -387,7 +387,7 @@ void GimbalInit()
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 4.0f,
+                .Kp = 6.0f,
                 .Ki = 0.0f,
                 .Kd = 0.0f,
                 .DeadBand = 0.2f,
@@ -396,16 +396,16 @@ void GimbalInit()
                 .MaxOut = 200.0f, // 初测限速 200 °/s, 防重装 Pitch 猛甩
             },
             .speed_PID = {
-                .Kp = 20.0f,
-                .Ki = 0.0f,
+                .Kp = 24.0f,
+                .Ki = 30.0f,
                 .Kd = 0.0f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 2500.0f,
-                .MaxOut = 10000.0f,
+                .IntegralLimit = 4000.0f,
+                .MaxOut = 18000.0f,
             },
-            .other_angle_feedback_ptr = &pitch_angle_fb,
-            .other_speed_feedback_ptr = &pitch_rate_fb,
-            .current_feedforward_ptr  = &pitch_voltage_ff, // 电压模式重力补偿前馈
+            .other_angle_feedback_ptr = &gimba_IMU_data->Pitch, // 1kHz 实时 Pitch 角度(°)
+            .other_speed_feedback_ptr = &INS_GyroDeg[X],        // 1kHz 实时 Pitch 角速度(°/s), 彻底消除 5ms 滞后震荡
+            .current_feedforward_ptr  = &pitch_voltage_ff,      // 电压模式重力补偿前馈
         },
         .controller_setting_init_config = {
             .angle_feedback_source = OTHER_FEED,
@@ -413,6 +413,7 @@ void GimbalInit()
             .outer_loop_type = ANGLE_LOOP,
             .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
             .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
+            .feedback_reverse_flag = FEEDBACK_DIRECTION_REVERSE, // 实测 Pitch 电机输出力矩与 IMU 正方向相反, 需反转输出电压
             .feedforward_flag = CURRENT_FEEDFORWARD,
         },
         .motor_type = GM6020,
@@ -487,8 +488,8 @@ void GimbalTask()
         dt = 0.005f; // RobotTask 默认 200Hz
 
     pitch_angle_fb = gimba_IMU_data->Pitch;
-    pitch_rate_fb  = gimba_IMU_data->Gyro[0] * RAD_2_DEGREE;
-    yaw_rate_fb    = gimba_IMU_data->Gyro[2] * RAD_2_DEGREE;
+    pitch_rate_fb  = INS_GyroDeg[X];
+    yaw_rate_fb    = INS_GyroDeg[Z];
 
     const uint8_t gimbal_active = (gimbal_cmd_recv.gimbal_mode != GIMBAL_ZERO_FORCE);
     GimbalUpdateParamsAndFF(dt, gimbal_active);

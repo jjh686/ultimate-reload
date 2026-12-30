@@ -1,11 +1,11 @@
 {
     // ===== cortex-debug 插件(调试必需)=====
     // 工具链 bin 目录,里面有 arm-none-eabi-gcc/gdb/objcopy 等
-    "cortex-debug.armToolchainPath": "D:\\msys64\\ucrt64\\bin",
+    "cortex-debug.armToolchainPath": "D:\\MSYS2\\ucrt64\\bin",
     // MSYS2 的 ARM 工具链包不含 gdb,这里用自带全部目标的 gdb-multiarch 代替 arm-none-eabi-gdb
     "cortex-debug.gdbPath": "D:\\msys64\\ucrt64\\bin\\gdb-multiarch.exe",
     // 当前调试器为 DAPLink(CMSIS-DAP),由 openocd 连接
-    "cortex-debug.openocdPath": "D:\\msys64\\ucrt64\\bin\\openocd.exe",
+    "cortex-debug.openocdPath": "C:\\Users\\jjh\\AppData\\Roaming\\Code\\User\\globalStorage\\bakesheep.emberprobe\\emberprobe\\openocd-win32-x64-d5f3cc004c4d6b9f47a0a9c5b262cba4b5207e641fefb92440985172ea65bba5\\bin\\openocd.exe",
     // 已停用 J-Link;若改回 JLink 调试,取消注释并填写 JLink 安装目录
     // "cortex-debug.JLinkGDBServerPath": "C:\\Program Files\\SEGGER\\JLink\\JLinkGDBServerCL.exe",
 
@@ -42,7 +42,8 @@
     "emberprobe.sampleFrequencyHz": 100,
     "C_Cpp.errorSquiggles": "disabled",
     "memory-view.trackDebuggers": [
-        "ozone"
+        "ozone",
+        "orbit"
     ],
     "orbit.defaultProgram": "d:\\STM32project\\RM\\changing\\终极重装\\终极重装\\build\\basic_framework.elf"
 }
