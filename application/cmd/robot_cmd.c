@@ -451,6 +451,7 @@ static void RemoteControlSet()
         // [修改] 原来是 "左开关[下] || 视觉丢目标". 视觉没接入时 target_state 恒为 NO_TARGET,
         //        这个条件在视觉档也成立, 会让"视觉模式"下摇杆照样累加;
         //        改成"非视觉档 || 视觉丢目标"才与注释语义一致.
+        const float prev_pitch = gimbal_cmd_send.pitch;
         if (!fs_switch_is_up(rc_data[TEMP].rc.switch_left_1) || vision_recv_data->target_state == NO_TARGET)
         { // 按照摇杆的输出大小进行角度增量,增益系数需调整
             // [修改] 摇杆向右时 yaw 目标应减小; 实测抬头为负/低头为正, 上推左摇杆(rocker_l1>0)抬头应减小 pitch
@@ -458,8 +459,27 @@ static void RemoteControlSet()
             gimbal_cmd_send.yaw -= 0.002f * (float)rc_data[TEMP].rc.rocker_l_;
             gimbal_cmd_send.pitch -= 0.0006f * (float)rc_data[TEMP].rc.rocker_l1;
         }
-        // 云台软件限位
-        LIMIT_MIN_MAX(gimbal_cmd_send.pitch, (float)PITCH_MIN_ANGLE, (float)PITCH_MAX_ANGLE);
+        // 云台软件限位: 解锁瞬间若初始角在限位外(如靠在 +11.1° 硬限位), 以 15°/s(0.075°/5ms) 柔和滑回限位内, 避免阶跃冲击震动
+        if (prev_pitch > (float)PITCH_MAX_ANGLE)
+        {
+            const float soft_max = (prev_pitch - 0.075f > (float)PITCH_MAX_ANGLE) ? (prev_pitch - 0.075f) : (float)PITCH_MAX_ANGLE;
+            if (gimbal_cmd_send.pitch > soft_max)
+                gimbal_cmd_send.pitch = soft_max;
+            if (gimbal_cmd_send.pitch < (float)PITCH_MIN_ANGLE)
+                gimbal_cmd_send.pitch = (float)PITCH_MIN_ANGLE;
+        }
+        else if (prev_pitch < (float)PITCH_MIN_ANGLE)
+        {
+            const float soft_min = (prev_pitch + 0.075f < (float)PITCH_MIN_ANGLE) ? (prev_pitch + 0.075f) : (float)PITCH_MIN_ANGLE;
+            if (gimbal_cmd_send.pitch < soft_min)
+                gimbal_cmd_send.pitch = soft_min;
+            if (gimbal_cmd_send.pitch > (float)PITCH_MAX_ANGLE)
+                gimbal_cmd_send.pitch = (float)PITCH_MAX_ANGLE;
+        }
+        else
+        {
+            LIMIT_MIN_MAX(gimbal_cmd_send.pitch, (float)PITCH_MIN_ANGLE, (float)PITCH_MAX_ANGLE);
+        }
 
         // 底盘参数: 右摇杆 上下=前进/后退, 左右=左右平移
         chassis_cmd_send.vx = 1.0f * (float)rc_data[TEMP].rc.rocker_r1; // 竖直 -> 前进/后退
