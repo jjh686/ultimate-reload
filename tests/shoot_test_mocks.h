@@ -13,6 +13,7 @@ UART_HandleTypeDef huart1, huart3;
 static FS_RC_ctrl_t remote[2];
 static Vision_Recv_s vision;
 static DJIMotorInstance motors[3];
+static DaemonInstance motor_daemons[3];
 static unsigned motor_count;
 static uint32_t tick;
 static CANCommInstance comm;
@@ -33,10 +34,16 @@ void *CANCommGet(CANCommInstance *instance)
 { (void)instance; return &chassis_fetch_data; }
 void CANCommSend(CANCommInstance *instance, uint8_t *data)
 { (void)instance; (void)data; }
+uint8_t DaemonIsOnline(DaemonInstance *daemon) { return daemon->temp_count > 0; }
+void PIDClear(PIDInstance *pid) { pid->Iout = 0; }
 DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config)
 {
     assert(motor_count < 3);
-    DJIMotorInstance *motor = &motors[motor_count++];
+    DJIMotorInstance *motor = &motors[motor_count];
+    motor->daemon = &motor_daemons[motor_count++];
+    motor->daemon->temp_count = 2;
+    motor->feed_cnt = 1;
+    motor->motor_type = config->motor_type;
     motor->motor_settings = config->controller_setting_init_config;
     return motor;
 }
@@ -88,14 +95,37 @@ static void init_applications(void)
     remote[TEMP].rc.switch_right_1 = FS_RC_SW_MID;
     remote[TEMP].rc.switch_right_2 = FS_RC_SW_UP;
     chassis_fetch_data.rest_heat = 150;
+    friction_l->measure.speed_aps = -FRICTION_DEFAULT_SPEED_APS;
+    friction_r->measure.speed_aps = FRICTION_DEFAULT_SPEED_APS;
 }
 
-static void step(uint32_t now, int16_t current, float angle)
+// Arm the wheel feedback before a test of the CMD state machine.
+static inline void wait_ready(uint32_t now)
+{
+    const uint8_t requested = remote[TEMP].rc.switch_left_2;
+    remote[TEMP].rc.switch_left_2 = FS_RC_SW_MID;
+    tick = now - FRICTION_READY_MS;
+    RobotCMDTask();
+    ShootTask();
+    tick = now;
+    RobotCMDTask();
+    ShootTask();
+    assert(queued_feedback.friction_ready);
+    remote[TEMP].rc.switch_left_2 = requested;
+}
+
+static inline void repeat_command(void)
+{
+    PubPushMessage(shoot_cmd_pub, &shoot_cmd_send);
+    ShootTask();
+}
+
+static inline void step(uint32_t now, int16_t current, float angle)
 {
     tick = now;
     loader->measure.real_current = current;
     loader->measure.total_angle = angle;
-    ShootTask(); // Publish latest feedback, executing the previous command.
+    repeat_command(); // Publish latest feedback, executing the previous command.
     RobotCMDTask();
     ShootTask(); // Execute resulting command; no jam transition occurs here.
 }

@@ -8,10 +8,11 @@ static void reset(uint32_t now)
 {
     remote[TEMP].rc.switch_right_1 = FS_RC_SW_UP;
     loader->motor_settings.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
-    step(now, 0, 0);
+    step(now - FRICTION_READY_MS - 1u, 0, 0);
     remote[TEMP].rc.switch_right_1 = FS_RC_SW_MID;
     remote[TEMP].rc.switch_left_2 = FS_RC_SW_UP;
     chassis_fetch_data.rest_heat = 150;
+    wait_ready(now);
 }
 
 int main(void)
@@ -168,7 +169,7 @@ int main(void)
     for (unsigned i = 0; i < 20; ++i)
     {
         tick += 10;
-        ShootTask();
+        repeat_command();
     }
     assert(shoot_cmd_send.jam_state == NORMAL && shoot_cmd_recv.jam_state == NORMAL);
     RobotCMDTask();
@@ -179,14 +180,14 @@ int main(void)
     position = ref();
     loader->measure.total_angle = position;
     tick += JAM_REVERSE_TIMEOUT_MS;
-    ShootTask();
+    repeat_command();
     assert(shoot_cmd_recv.jam_state == ABNORMAL);
     near(ref(), position); // Arrival is a CMD decision, not a Shoot decision.
     RobotCMDTask();
     ShootTask();
     assert(shoot_cmd_send.jam_state == JAM_RECOVER);
     tick += JAM_RECOVER_MS;
-    ShootTask();
+    repeat_command();
     assert(shoot_cmd_recv.jam_state == JAM_RECOVER);
     near(ref(), 0);
     RobotCMDTask();

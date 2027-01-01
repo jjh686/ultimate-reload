@@ -12,7 +12,7 @@ try {
     New-Item build -ItemType Directory -Force | Out-Null
     # Use the real firmware types; unused CMSIS ARM intrinsics are never executed.
     # The cast warnings belong to CMSIS's 32-bit MMIO addresses on a 64-bit host.
-    foreach ($testName in @('shoot_jam_test', 'shoot_cmd_test')) {
+    foreach ($testName in @('shoot_jam_test', 'shoot_cmd_test', 'shoot_interlock_test')) {
         $heatModes = @(0, 1)
         foreach ($heatMode in $heatModes) {
             & $Compiler -std=gnu11 -DUSE_HAL_DRIVER -DSTM32F407xx -DARM_MATH_CM4 `

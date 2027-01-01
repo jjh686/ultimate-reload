@@ -100,11 +100,18 @@ static void JAM_CHECK(uint32_t now, uint8_t feedback_updated)
         return;
     }
 
-    // 没有新反馈时停发, 不用旧电流继续确认卡弹或生成位置目标
-    if (!feedback_updated)
+    // 先检查拨弹许可，再判断单发边沿和卡弹。Shoot 还会在执行前复查本周期反馈。
+    if (!feedback_updated || shoot_cmd_send.friction_mode != FRICTION_ON ||
+        !shoot_fetch_data.friction_ready)
     {
         shoot_cmd_send.load_mode = LOAD_STOP;
-        if (shoot_cmd_send.jam_state == DOUBT)
+        // 摩擦轮恢复就绪后不补发被拦截的单发，也不追赶旧目标。
+        previous_load_mode = mode;
+        single_pending = 0;
+        shoot_cmd_send.loader_angle_ref = 0;
+        if (shoot_cmd_send.jam_state == ABNORMAL || shoot_cmd_send.jam_state == JAM_RECOVER)
+            shoot_cmd_send.jam_state = JAM_LOCKED; // 退卡中断后需先停发复位
+        else if (shoot_cmd_send.jam_state == DOUBT)
             shoot_cmd_send.jam_state = NORMAL;
         doubt_current_time = 0;
         healthy_t0 = now;
@@ -113,7 +120,7 @@ static void JAM_CHECK(uint32_t now, uint8_t feedback_updated)
 
     if (mode == LOAD_1_BULLET && previous_load_mode != LOAD_1_BULLET)
     {
-        single_target = angle + ONE_BULLET_DELTA_ANGLE * REDUCTION_RATIO_LOADER;
+        single_target = angle + LOADER_STEP_ROTOR_DEG;
         single_pending = 1; // 单发指令只锁存一次目标, 回退后继续完成原目标
     }
     previous_load_mode = mode;

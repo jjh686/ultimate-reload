@@ -39,9 +39,11 @@
 #endif
 #define SHOOT_FIXED_RATE 8.0f // 连发射频, 发/秒
 #define FRICTION_DEFAULT_SPEED_APS 10000.0f // 摩擦轮默认转子角速度, °/s, 约1667 rpm
+#define FRICTION_READY_TOLERANCE 0.05f // 每只轮相对自身有符号目标的允许误差，待实测
+#define FRICTION_READY_MS 100u         // 两轮同时连续达标时长，ms
 
 //卡弹参数
-#define JAM_CURRENT_TH      7000.0f  // 电流阈值(原始值). M2006/C610 满量程 ±10000      正常拨弹 1000~4000, 卡住会冲到 8000+
+#define JAM_CURRENT_TH      7000.0f  // 旧机构的反馈电流原始值阈值，M3508/C620 待空载和受控负载标定
 #define JAM_DOUBT_TIME          30u      // 连续过流确认时间, ms
 #define JAM_BACK_ANGLE          8.0f     // 拨盘输出轴回退角度, °
 #define JAM_ANGLE_TOLERANCE     0.5f     // 输出轴到位容差, °
@@ -60,9 +62,10 @@
 #define PITCH_MAX_ANGLE 9.2f        // 云台竖直方向最大角度(低头下死点约 +11.15°, 留约 2.0° 安全缓冲 + 5720u 编码器硬保护)
 #define PITCH_MIN_ANGLE -20.0f      // 云台竖直方向最小角度(带载抬头硬限位/线束阻力约 -21.0°, 留约 1.0° 余量防顶死过流, 总行程 29.2°)
 #define PITCH_GRAVITY_FF_COEF 2950.0f          //pitch 重力前馈
-#define ONE_BULLET_DELTA_ANGLE 36    // 发射一发弹丸拨盘转动的距离,由机械设计图纸给出
-#define REDUCTION_RATIO_LOADER 36.0f // 2006拨盘电机的减速比,英雄需要修改为3508的19.0f
-#define NUM_PER_CIRCLE 10            // 拨盘一圈的装载量
+#define NUM_PER_CIRCLE 6u                            // 42 mm 拨盘每圈 6 个等分弹位
+#define ONE_BULLET_DELTA_ANGLE (360.0f / NUM_PER_CIRCLE) // 拨盘输出轴每格角度
+#define REDUCTION_RATIO_LOADER (3591.0f / 187.0f)     // M3508 原装减速箱直连，无额外传动
+#define LOADER_STEP_ROTOR_DEG (ONE_BULLET_DELTA_ANGLE * REDUCTION_RATIO_LOADER)
 #define PITCH_FFA  8900
 #define PITCH_FFB  1800
 
@@ -291,6 +294,7 @@ typedef struct
 {
     int16_t loader_current;       // 保留电流方向, 避免负电流转成无符号数
     float loader_angle;          // 转子累计角度, 已统一为拨弹方向为正
+    uint8_t friction_ready;      // 双轮在线且均已按指定方向稳定到速
 } Shoot_Upload_Data_s;
 
 /* ----------------ui绘制所需----------------*/

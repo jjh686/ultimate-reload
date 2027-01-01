@@ -2,7 +2,9 @@
 
 static void update(void)
 {
-    step(++tick, 0, 0);
+    ++tick;
+    RobotCMDTask();
+    ShootTask();
 }
 
 int main(void)
@@ -13,6 +15,7 @@ int main(void)
     remote[TEMP].rc.switch_right_1 = FS_RC_SW_MID;
     remote[TEMP].rc.switch_right_2 = FS_RC_SW_UP;
     robot_state = ROBOT_READY;
+    wait_ready(0);
     shoot_cmd_send.shoot_mode = SHOOT_OFF; // Startup default before any emergency toggle.
 
     chassis_fetch_data.rest_heat = 80;
@@ -56,7 +59,7 @@ int main(void)
     assert(shoot_cmd_send.friction_mode == FRICTION_OFF);
     remote[TEMP].rc.switch_left_2 = FS_RC_SW_DOWN;
     update();
-    assert(shoot_cmd_send.load_mode == LOAD_1_BULLET);
+    assert(shoot_cmd_send.load_mode == LOAD_STOP && loader->stop_flag == MOTOR_STOP);
 
     // Emergency wins over active loader/friction switches on every cycle.
     remote[TEMP].rc.switch_left_2 = FS_RC_SW_UP;
