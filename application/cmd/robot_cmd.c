@@ -289,61 +289,24 @@ void RobotCMDInit()
  */
 static void CalcOffsetAngle()
 {
-    // 别名angle提高可读性,不然太长了不好看,虽然基本不会动这个函数
-    static float angle;
-    angle = gimbal_fetch_data.yaw_motor_single_round_angle; // 从云台获取的当前yaw电机单圈角度
-#if YAW_ECD_GREATER_THAN_4096                               // 如果大于180度
-    if (angle > YAW_ALIGN_ANGLE && angle <= 180.0f + YAW_ALIGN_ANGLE)
-        {
-            gimbal_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-            chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-        }
-    else if (angle > 180.0f + YAW_ALIGN_ANGLE)
-        {
-            gimbal_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE - 360.0f;
-            chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE - 360.0f;
-        }
-    else
-        {
-            gimbal_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-            chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-        }
-#else // 小于180度
-    // if (angle > YAW_ALIGN_ANGLE)
-    //     {
-    //         gimbal_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-    //         chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-    //     }
-    // else if (angle <= YAW_ALIGN_ANGLE && angle >= YAW_ALIGN_ANGLE - 180.0f)
-    //     {
-    //         gimbal_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-    //         chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE;
-    //     }
-    // else
-    //     {
-    //         gimbal_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE + 360.0f;
-    //         chassis_cmd_send.offset_angle = angle - YAW_ALIGN_ANGLE + 360.0f;
-    //     }
-     angle = angle - YAW_ALIGN_ANGLE;
+    // 统一按 [-180°, +180°] 折算相对正前方的夹角, 任意 YAW_CHASSIS_ALIGN_ECD(0~8191) 跨零均正确
+    float angle = (float)gimbal_fetch_data.yaw_motor_single_round_angle - YAW_ALIGN_ANGLE;
     if (angle > 180.0f)
         angle -= 360.0f;
     else if (angle < -180.0f)
         angle += 360.0f;
-        //  gimbal_cmd_send.offset_angle = angle;
-        //  chassis_cmd_send.offset_angle = angle;
-    if(chassis_cmd_send.chassis_mode == CHASSIS_FOLLOW_GIMBAL_YAW)
+
+    if (chassis_cmd_send.chassis_mode == CHASSIS_ROTATE ||
+        chassis_cmd_send.chassis_mode == CHASSIS_RECOVER)
     {
-        gimbal_cmd_send.offset_angle = angle;
-        chassis_cmd_send.offset_angle = angle;
-        
-    }
-    else if (chassis_cmd_send.chassis_mode == CHASSIS_ROTATE ||
-             chassis_cmd_send.chassis_mode == CHASSIS_RECOVER)
-    {
-        gimbal_cmd_send.offset_angle = -angle;
+        gimbal_cmd_send.offset_angle  = -angle;
         chassis_cmd_send.offset_angle = -angle;
     }
-#endif
+    else
+    {
+        gimbal_cmd_send.offset_angle  = angle;
+        chassis_cmd_send.offset_angle = angle;
+    }
 }
 
 /**

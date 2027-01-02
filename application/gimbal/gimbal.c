@@ -552,10 +552,10 @@ void GimbalInit()
 {
     gimba_IMU_data = INS_Init(); // IMU先初始化, 获取姿态数据指针
 
-    // YAW: GM6020 电压模式(0x1FF), 实物 CAN2 ID2 (反馈 0x206)
+    // YAW: GM6020 电压模式(0x1FF), 挂底盘CAN2↔滑环↔云台CAN1 共享总线, ID2 (反馈 0x206), 与 CANComm(0x311/0x312) 零冲突
     Motor_Init_Config_s yaw_config = {
         .can_init_config = {
-            .can_handle = &hcan2,
+            .can_handle = &hcan1,
             .tx_id = GIMBAL_YAW_MOTOR_ID,
         },
         .controller_param_init_config = {
