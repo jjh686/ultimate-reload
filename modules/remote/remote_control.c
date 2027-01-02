@@ -33,9 +33,10 @@
  *   就把 FS_RC_MID 改成"回中时 sbus_buf 的原始通道值".
  *   常见值: Futaba/SBUS 标准 992, 部分 FlySky 接收机为 1000 或 1024.
  * ========================================================================= */
-#define FS_RC_MID       992 // SBUS 通道中位值(不是 DT7 的 1024)
-#define FS_RC_DEADBAND  60  // 中位死区, 单位同通道值, 15 约等于满量程的 1%
-#define FS_RC_RANGE     660 // 摇杆最大输出, 与 DT7 保持一致的 ±660
+#define FS_RC_MID            992 // SBUS 通道中位值(不是 DT7 的 1024)
+#define FS_RC_DEADBAND       60  // 带回中弹簧摇杆(Yaw/底盘vx/vy)中位死区
+#define FS_RC_PITCH_DEADBAND 150 // 左摇杆上下(CH3油门,无回中弹簧)专用加大死区(满量程±660的~23%),防手动回中慢漂
+#define FS_RC_RANGE          660 // 摇杆最大输出, 与 DT7 保持一致的 ±660
 
 // 遥控器数据
 static RC_ctrl_t rc_ctrl[2];     //[0]:当前数据TEMP,[1]:上一次的数据LAST.用于按键持续按下和切换的判断
@@ -138,13 +139,29 @@ static void fs_to_rc(const uint8_t *sbus_buf)
      * 限幅: 超过 ±FS_RC_RANGE 钳位, 防止个别接收机量程偏大导致输出过大. */
     for (uint8_t i = 0; i < 4; ++i)
     {
-        int16_t *ch = &fs_rc_ctrl[TEMP].rc.rocker_l_ + i; // 4个摇杆量在结构体中连续存放
-        if (abs(*ch) <= FS_RC_DEADBAND)
+        int16_t *ch = &fs_rc_ctrl[TEMP].rc.rocker_l_ + i; // 4个摇杆量在结构体中连续存放: l_, l1, r_, r1
+        const int16_t db = (ch == &fs_rc_ctrl[TEMP].rc.rocker_l1) ? FS_RC_PITCH_DEADBAND : FS_RC_DEADBAND;
+        if (abs(*ch) <= db)
+        {
             *ch = 0; // 回中/微小抖动, 直接归零
-        else if (*ch > FS_RC_RANGE)
-            *ch = FS_RC_RANGE;
-        else if (*ch < -FS_RC_RANGE)
-            *ch = -FS_RC_RANGE;
+        }
+        else
+        {
+            int32_t val = *ch;
+            if (val > FS_RC_RANGE)
+                val = FS_RC_RANGE;
+            else if (val < -FS_RC_RANGE)
+                val = -FS_RC_RANGE;
+            if (ch == &fs_rc_ctrl[TEMP].rc.rocker_l1)
+            {
+                // 扣除死区偏置并等比映射回 ±FS_RC_RANGE, 刚出 ±150 死区从 0°/s 平滑起步且满杆速度不变
+                if (val > 0)
+                    val = (val - db) * FS_RC_RANGE / (FS_RC_RANGE - db);
+                else
+                    val = (val + db) * FS_RC_RANGE / (FS_RC_RANGE - db);
+            }
+            *ch = (int16_t)val;
+        }
     }
            
     //旋钮

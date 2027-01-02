@@ -60,6 +60,7 @@ static float pitch_load_alpha = 0.0f;
 /* Pitch 重力前馈专用 1.3Hz 低通实测角(既不因 ref 跳变反推, 又能将 14Hz 结构模态衰减 10 倍) */
 static float pitch_ff_angle_lpf = 0.0f;
 static uint8_t pitch_ff_lpf_inited = 0;
+static float pitch_fric_ff_state = 0.0f; // 静摩擦突破前馈状态(快升缓降, 消除停杆骤降卡顿后二次点头)
 
 /* 结合 M2006 堵转检测与行程标定状态 */
 static Dock_2006_State_e dock_state = DOCK_IDLE;
@@ -71,33 +72,33 @@ static uint8_t dock_pos_stop_valid = 0;
 static uint8_t dock_neg_stop_valid = 0;
 
 /* ==================== 在线调参变量 (EmberProbe 可直接修改并实时生效) ==================== */
-/* Yaw 保守安全初值 (电压模式 0x1FF, 先确认方向无误再逐步加大增益) */
-volatile float dbg_yaw_akp       = 4.0f;     // 角度环 Kp
-volatile float dbg_yaw_skp       = 30.0f;    // 速度环 Kp
-volatile float dbg_yaw_ski       = 0.0f;     // 速度环 Ki (初测置0防积分飞车)
-volatile float dbg_yaw_smaxout   = 10000.0f; // 电压限幅 (稳后可逐步放到 20000~24000)
+/* Yaw 实装闭环初调参数 (电压模式 0x1FF, 已验证正负反馈正确, 需克服 ±5500 滑环/轴承静摩擦) */
+volatile float dbg_yaw_akp       = 12.0f;    // 角度环 Kp
+volatile float dbg_yaw_skp       = 60.0f;    // 速度环 Kp
+volatile float dbg_yaw_ski       = 80.0f;    // 速度环 Ki (克服 ±5500 静摩擦消除静差)
+volatile float dbg_yaw_smaxout   = 20000.0f; // 电压限幅 (稳后可放到 24000)
 volatile float dbg_yaw_ff_gain   = 0.0f;     // 底盘跟随角速度前馈系数 (初测置0, 稳后可试 0.6~0.8)
 volatile float dbg_yaw_bemf_ff   = 0.0f;     // 反电动势电压前馈 (counts / (°/s), 稳后可参考哨兵标定)
 
-/* Pitch 空载 / 重载双参数集 (电压模式 0x1FF, 空载与重载均已实测定版, 支持纯软件自动判载无缝切换) */
-volatile uint8_t dbg_pitch_auto_load   = 1;     // 1=自动识别空载/重载并平滑切换, 0=手动锁死 dbg_pitch_load_mode
-volatile uint8_t dbg_pitch_load_mode   = 0;     // 0=空载(未结合发射机构), 1=重载(已结合42mm发射机构)
-volatile float   dbg_pitch_vff_gain    = 0.85f; // Pitch 目标速度前馈系数(提升遥控跟手响应, 0~1.2)
-volatile float   dbg_pitch_fric_empty  = 900.0f;// 空载静摩擦突破前馈(counts, 约占±1450静摩擦的60%, 松手自动归零)
-volatile float   dbg_pitch_fric_loaded = 1400.0f;// 重载静摩擦突破前馈(counts, 约占±2350静摩擦的60%, 松手自动归零)
+/* Pitch 连杆反面统一居中定版参数 (电压模式 0x1FF, 空/带载仅差~2100<静摩擦全宽, 一套参数通吃, 默认关闭切档防误切) */
+volatile uint8_t dbg_pitch_auto_load   = 0;     // 0=反面统一参数通吃(推荐, 0误切); 1=启用自动双参数切换
+volatile uint8_t dbg_pitch_load_mode   = 0;     // 0=默认统一参数集, 1=备用重载集
+volatile float   dbg_pitch_vff_gain    = 1.00f; // Pitch 目标速度前馈系数(紧跟 ref 消除停杆拖尾, 0~1.2)
+volatile float   dbg_pitch_fric_empty  = 700.0f;// 反面统一静摩擦突破前馈(counts, 起步快升/停杆0.08s缓降不卡顿)
+volatile float   dbg_pitch_fric_loaded = 700.0f;// 反面统一静摩擦突破前馈(counts)
 volatile float   dbg_bus_voltage_v     = 24.0f; // 母线电压(V), 供重力前馈归一化 (后续可接入裁判/超电电压)
 volatile PitchProfile_s dbg_pitch_empty = {
-    .angle_kp     = 12.0f,
-    .speed_kp     = 20.0f,
-    .speed_ki     = 60.0f,
+    .angle_kp     = 16.0f,
+    .speed_kp     = 35.0f,
+    .speed_ki     = 120.0f,
     .speed_maxout = 18000.0f,
     .ff_cos       = PITCH_FF_EMPTY_COS,
     .ff_sin       = PITCH_FF_EMPTY_SIN,
 };
 volatile PitchProfile_s dbg_pitch_loaded = {
-    .angle_kp     = 12.0f,
-    .speed_kp     = 24.0f,
-    .speed_ki     = 100.0f,
+    .angle_kp     = 16.0f,
+    .speed_kp     = 35.0f,
+    .speed_ki     = 120.0f,
     .speed_maxout = 18000.0f,
     .ff_cos       = PITCH_FF_LOADED_COS,
     .ff_sin       = PITCH_FF_LOADED_SIN,
@@ -324,13 +325,13 @@ static void GimbalUpdateParamsAndFF(float dt, uint8_t active)
     LIMIT_MIN_MAX(p_ski, 0.0f, 1000.0f);
     LIMIT_MIN_MAX(p_max, 0.0f, 24000.0f);
 
-    // 曲柄连杆低头区增益自适应调度: fb 从 +4.0° -> +9.5° 靠近下死点时机械增力比上升,
-    // 按传动比平滑将 speed_kp / angle_kp 降至 55% (speed_ki 降至 70%), 零相位滞后消除 16Hz 共振
+    // 曲柄连杆低头区增益自适应调度: 反面 fb 从 +9.0° -> +16.0° 靠近底部时机械增力比上升,
+    // 按传动比平滑将 speed_kp / angle_kp 降至 55% (speed_ki 降至 70%), 保持中段高刚度并压制低头共振
     float low_gain_scale = 1.0f;
     float low_ki_scale   = 1.0f;
-    if (pitch_angle_fb > 4.0f)
+    if (pitch_angle_fb > 9.0f)
     {
-        float u = (pitch_angle_fb - 4.0f) / 5.5f;
+        float u = (pitch_angle_fb - 9.0f) / 7.0f;
         LIMIT_MIN_MAX(u, 0.0f, 1.0f);
         low_gain_scale = 1.0f - 0.45f * u; // 1.00 -> 0.55
         low_ki_scale   = 1.0f - 0.30f * u; // 1.00 -> 0.70
@@ -355,6 +356,7 @@ static void GimbalUpdateParamsAndFF(float dt, uint8_t active)
         last_pitch_ref         = gimbal_cmd_recv.pitch;
         pitch_ref_inited       = 1;
         pitch_unlock_elapsed_s = 0.0f;
+        pitch_fric_ff_state    = 0.0f;
         pitch_speed_ff         = 0.0f;
         pitch_voltage_ff       = 0.0f;
         yaw_speed_ff           = 0.0f;
@@ -397,7 +399,39 @@ static void GimbalUpdateParamsAndFF(float dt, uint8_t active)
     }
     float p_fric = LerpFloat(dbg_pitch_fric_empty, dbg_pitch_fric_loaded, pitch_load_alpha);
     LIMIT_MIN_MAX(p_fric, 0.0f, 3000.0f);
-    const float u_fric = (pitch_unlock_elapsed_s < 0.25f) ? 0.0f : (p_fric * tanhf(d_pitch_ref_dt / 12.0f));
+    const float u_fric_target = (pitch_unlock_elapsed_s < 0.25f) ? 0.0f : (p_fric * tanhf(d_pitch_ref_dt / 12.0f));
+    if (fabsf(u_fric_target) >= fabsf(pitch_fric_ff_state) || (u_fric_target * pitch_fric_ff_state < 0.0f))
+    {
+        // 起步/加速/换向: 立即跟上突破静摩擦
+        pitch_fric_ff_state = u_fric_target;
+    }
+    else
+    {
+        // 停杆/减速: 0.08s 指数平滑撤出, 避免骤降把云台刹卡在半路导致 0.4s 后二次补点头/抬头
+        const float decay = dt / (0.08f + dt);
+        pitch_fric_ff_state += decay * (u_fric_target - pitch_fric_ff_state);
+        if (fabsf(pitch_fric_ff_state) < 5.0f && fabsf(u_fric_target) < 1.0f)
+            pitch_fric_ff_state = 0.0f;
+    }
+    float u_fric = pitch_fric_ff_state;
+
+    const uint16_t p_ecd = pitch_motor->measure.ecd;
+    const uint8_t  p_near_bdc = (uint8_t)(DaemonIsOnline(pitch_motor->daemon) &&
+                                          p_ecd >= PITCH_ECD_BRAKE_START &&
+                                          p_ecd <= PITCH_ECD_SAFE_MAX);
+    if (p_near_bdc)
+    {
+        // 靠近下死点(5631)时立刻切断向下速度/静摩擦前馈与正向积分累积, 防止过冲翻死点
+        if (pitch_speed_ff > 0.0f)
+            pitch_speed_ff = 0.0f;
+        if (u_fric > 0.0f)
+        {
+            u_fric = 0.0f;
+            pitch_fric_ff_state = 0.0f;
+        }
+        if (pitch_motor->motor_controller.speed_PID.Iout > 0.0f)
+            pitch_motor->motor_controller.speed_PID.Iout = 0.0f;
+    }
 
     float v_bus = dbg_bus_voltage_v;
     LIMIT_MIN_MAX(v_bus, 18.0f, 28.0f);
@@ -420,6 +454,17 @@ static void GimbalUpdateParamsAndFF(float dt, uint8_t active)
     }
 
     pitch_voltage_ff = (ff_cos * p_cos + ff_sin * p_sin + u_fric) * v_scale;
+    if (p_near_bdc)
+    {
+        // 编码器防死点刹车墙: 死点附近 d(fb)/d(ecd)->0 导致 IMU 失明, 直接用转子角速度做反向粘滞刹车 + 柔和回托
+        float u_brake = 0.0f;
+        if (pitch_motor->measure.speed_aps > 0.0f)
+            u_brake -= 15.0f * pitch_motor->measure.speed_aps;
+        if (p_ecd > (PITCH_ECD_BRAKE_START + 100u))
+            u_brake -= 12.0f * (float)(p_ecd - (PITCH_ECD_BRAKE_START + 100u));
+        LIMIT_MIN_MAX(u_brake, -8000.0f, 0.0f);
+        pitch_voltage_ff += u_brake * unlock_ff_scale;
+    }
     LIMIT_MIN_MAX(pitch_voltage_ff, -12000.0f, 12000.0f);
 
     // 5. Yaw 速度前馈(底盘自稳) + 电压前馈(反电动势补偿)
@@ -560,21 +605,21 @@ void GimbalInit()
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 4.0f,
+                .Kp = 12.0f,
                 .Ki = 0.0f,
                 .Kd = 0.0f,
-                .DeadBand = 0.5f,
+                .DeadBand = 0.3f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 100.0f,
-                .MaxOut = 250.0f, // 初测限速 250 °/s, 稳后可放宽到 500
+                .MaxOut = 400.0f, // 放宽外环限速至 400 °/s
             },
             .speed_PID = {
-                .Kp = 30.0f,
-                .Ki = 0.0f,
+                .Kp = 60.0f,
+                .Ki = 80.0f,
                 .Kd = 0.0f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 2000.0f,
-                .MaxOut = 10000.0f,
+                .IntegralLimit = 6000.0f, // 覆盖 ±5500 轴承/滑环静摩擦, 消除稳态静差
+                .MaxOut = 20000.0f,
             },
             .other_angle_feedback_ptr = &gimba_IMU_data->YawTotalAngle,
             .other_speed_feedback_ptr = &INS_GyroDeg[Z], // 1kHz 实时角速度(°/s), 消除 200Hz 反馈滞后
@@ -600,7 +645,7 @@ void GimbalInit()
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 12.0f,
+                .Kp = 16.0f,
                 .Ki = 0.0f,
                 .Kd = 0.0f,
                 .DeadBand = 0.2f,
@@ -609,8 +654,8 @@ void GimbalInit()
                 .MaxOut = 110.0f, // 限速 110 °/s (> 摇杆满杆 79 °/s), 保证跟手不拖尾
             },
             .speed_PID = {
-                .Kp = 24.0f,
-                .Ki = 100.0f,
+                .Kp = 35.0f,
+                .Ki = 120.0f,
                 .Kd = 0.0f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
                 .IntegralLimit = 6000.0f,
@@ -627,7 +672,7 @@ void GimbalInit()
             .outer_loop_type = ANGLE_LOOP,
             .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
             .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
-            .feedback_reverse_flag = FEEDBACK_DIRECTION_REVERSE, // 实测 Pitch 电机输出力矩与 IMU 正方向相反, 需反转输出电压
+            .feedback_reverse_flag = FEEDBACK_DIRECTION_NORMAL, // 连杆反面工作区(抬头ecd减小4227->3456, 低头ecd增大4227->5519), 极性与正面相反
             .feedforward_flag = CURRENT_AND_SPEED_FEEDFORWARD,
         },
         .motor_type = GM6020,

@@ -12,6 +12,7 @@
  ******************************************************************************
  */
 #include "ins_task.h"
+#include "robot_def.h"
 #include "controller.h"
 #include "QuaternionEKF.h"
 #include "spi.h"
@@ -61,9 +62,16 @@ static void InitQuaternion(float *init_q4)
     for (uint8_t i = 0; i < 100; ++i)
     {
         BMI088_Read(&BMI088);
+#ifdef GIMBAL_BOARD
+        // 云台板实装朝向与 INS_Task 一致: 右手系 (-X, -Y, +Z), 确保上电初值四元数与实时姿态一致
+        acc_init[X] += -BMI088.Accel[X];
+        acc_init[Y] += -BMI088.Accel[Y];
+        acc_init[Z] +=  BMI088.Accel[Z];
+#else
         acc_init[X] += BMI088.Accel[X];
         acc_init[Y] += BMI088.Accel[Y];
         acc_init[Z] += BMI088.Accel[Z];
+#endif
         DWT_Delay(0.001);
     }
     for (uint8_t i = 0; i < 3; ++i)
@@ -129,13 +137,23 @@ void INS_Task(void)
     if ((count % 1) == 0)
     {
         BMI088_Read(&BMI088);
-        //将c板逆时针90度旋转,使其与机体坐标系一致
+#ifdef GIMBAL_BOARD
+        // 重装云台板实装朝向: 右手系 (-X, -Y, +Z), 使 INS.Pitch 直接对应真实俯仰(抬头为负/低头为正), INS.Yaw 保持不变
+        INS.Accel[X] = -BMI088.Accel[X];
+        INS.Accel[Y] = -BMI088.Accel[Y];
+        INS.Accel[Z] =  BMI088.Accel[Z];
+        INS.Gyro[X]  = -BMI088.Gyro[X];
+        INS.Gyro[Y]  = -BMI088.Gyro[Y];
+        INS.Gyro[Z]  =  BMI088.Gyro[Z];
+#else
+        // 将c板逆时针90度旋转,使其与机体坐标系一致
         INS.Accel[X] = BMI088.Accel[Y];
         INS.Accel[Y] = -BMI088.Accel[X];
         INS.Accel[Z] = BMI088.Accel[Z];
         INS.Gyro[X] = BMI088.Gyro[Y];
         INS.Gyro[Y] = -BMI088.Gyro[X];
         INS.Gyro[Z] = BMI088.Gyro[Z];
+#endif
 
         // demo function,用于修正安装误差,可以不管,本demo暂时没用
         IMU_Param_Correction(&IMU_Param, INS.Gyro, INS.Accel);

@@ -56,11 +56,12 @@
 // 云台参数
 #define YAW_CHASSIS_ALIGN_ECD 6795  // 云台和底盘对齐指向相同方向时的电机编码器值(实测6795),若对云台有机械改动需要修改
 #define YAW_ECD_GREATER_THAN_4096 1 // ALIGN_ECD值是否大于4096,是为1,否为0(CalcOffsetAngle已统一±180°折算)
-#define PITCH_HORIZON_ECD 6241      // 云台处于水平位置(0°)时实测编码器值(正面工作区),若对云台有机械改动需要修改
-#define PITCH_ECD_SAFE_MIN 5720u    // 连杆正面安全编码器下限(下死点约5450, 低头过冲约5850, 留250+格安全距离防翻死点且不误触发)
-#define PITCH_ECD_SAFE_MAX 6800u    // 连杆正面安全编码器上限(抬头-21°约6570, 越界自动卸力)
-#define PITCH_MAX_ANGLE 9.2f        // 云台竖直方向最大角度(低头下死点约 +11.15°, 留约 2.0° 安全缓冲 + 5720u 编码器硬保护)
-#define PITCH_MIN_ANGLE -20.0f      // 云台竖直方向最小角度(带载抬头硬限位/线束阻力约 -21.0°, 留约 1.0° 余量防顶死过流, 总行程 29.2°)
+#define PITCH_HORIZON_ECD 4227      // 云台处于水平位置(0°)时实测编码器值(连杆反面工作区),若对云台有机械改动需要修改
+#define PITCH_ECD_SAFE_MIN 2800u    // 连杆反面安全编码器下限(抬头实测3205留405格余量, 越界自动卸力)
+#define PITCH_ECD_BRAKE_START 5200u // 连杆反面编码器防死点刹车墙起始值(下死点实测5631, 提前431格清正向积分+转子阻尼刹车)
+#define PITCH_ECD_SAFE_MAX 5660u    // 连杆反面安全编码器上限(精准卡在5631下死点外侧, 允许断电靠底解锁, 翻过即断力)
+#define PITCH_MAX_ANGLE 11.5f       // 云台竖直方向最大角度(对应ecd≈4980, 距5631下死点留650格安全缓冲)
+#define PITCH_MIN_ANGLE -15.5f      // 云台竖直方向最小角度(避开-16.7°上端阻力区, 总有效行程 27.0°)
 #define PITCH_GRAVITY_FF_COEF 2950.0f          //pitch 重力前馈
 #define NUM_PER_CIRCLE 6u                            // 42 mm 拨盘每圈 6 个等分弹位
 #define ONE_BULLET_DELTA_ANGLE (360.0f / NUM_PER_CIRCLE) // 拨盘输出轴每格角度
@@ -74,13 +75,15 @@
 #define GIMBAL_YAW_MOTOR_ID     2u      // Yaw   GM6020 (云台CAN1/底盘CAN2共享总线, rx=0x206)
 #define GIMBAL_DOCK_2006_ID     4u      // 结合机构 M2006 (CAN2, rx=0x204)
 
-// 重装 Pitch 空载/重载双重力前馈参数 (电压 counts)
-// 公式: u_ff = (ff_cos * cos(pitch_ref) + ff_sin * sin(pitch_ref)) * (24.0f / V_bus)
-#define PITCH_FF_EMPTY_COS      1800.0f  // 空载(未挂载42mm发射机构) cos项(上下迟滞中值精修, 防抬头积分偏负)
-#define PITCH_FF_EMPTY_SIN      -6500.0f // 空载 sin项(精修: -20.5°给+3962, +8°给+877)
-#define PITCH_FF_LOADED_COS     -3800.0f // 重载(已挂载42mm发射机构) cos项(235s全行程迟滞中值精修)
-#define PITCH_FF_LOADED_SIN     8000.0f  // 重载(已挂载42mm发射机构) sin项(消除-20°过补2030并进一步压制14Hz模态)
-#define PITCH_LOAD_BLEND_S      0.4f    // 空载<->重载参数平滑过渡时间 (s)
+// 重装 Pitch 连杆反面统一重力前馈参数 (电压 counts)
+// 反面增力比大: 实测空载(+1800/-3300)与带载(-300/-2600)仅差 ~2100 (< 静摩擦全宽 ~4000),
+// 取居中统一前馈 (+750 / -2950) 残余误差仅 ±1050, 一套参数空载/带载通吃且 0 误切、0 切档扰动
+// 公式: u_ff = (ff_cos * cos(pitch_fb_lpf) + ff_sin * sin(pitch_fb_lpf)) * (24.0f / V_bus)
+#define PITCH_FF_EMPTY_COS      750.0f   // 反面居中统一 cos项 (实测空载+1800 / 带载-300 之中值)
+#define PITCH_FF_EMPTY_SIN      -2950.0f // 反面居中统一 sin项 (实测空载-3300 / 带载-2600 之中值)
+#define PITCH_FF_LOADED_COS     750.0f   // 与空载统一, 空/带载无缝通吃
+#define PITCH_FF_LOADED_SIN     -2950.0f // 与空载统一, 空/带载无缝通吃
+#define PITCH_LOAD_BLEND_S      0.4f     // 保留双参数集过渡接口 (s)
 
 // 结合机构 M2006 (CAN2, ID 4) 手动点动与堵转保护参数
 // 注意: dji_motor 速度环单位为转子角速度 °/s (1 rpm = 6 °/s), 2006 减速比 36:1
