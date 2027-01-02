@@ -104,10 +104,12 @@ volatile PitchProfile_s dbg_pitch_loaded = {
     .ff_sin       = PITCH_FF_LOADED_SIN,
 };
 
-/* 结合 M2006 点动与堵转阈值在线可调参数 */
-volatile float   dbg_dock_speed_aps  = DOCK_2006_SPEED_APS;     // 点动转速 (°/s, 1800 = 300rpm转子)
-volatile float   dbg_dock_stall_th   = DOCK_2006_STALL_CURR_TH; // 堵转电流阈值 (4500 ≈ 4.5A)
-volatile uint8_t dbg_dock_zero_reset = 0;                       // 置 1 清零行程原点并重新记录两端行程
+/* 结合 M2006 点动、堵转阈值与无遥控台架测试在线可调参数 */
+volatile float    dbg_dock_speed_aps  = DOCK_2006_SPEED_APS;     // 点动转速 (°/s, 1800 = 300rpm转子)
+volatile float    dbg_dock_stall_th   = DOCK_2006_STALL_CURR_TH; // 堵转电流阈值 (4500 ≈ 4.5A)
+volatile uint8_t  dbg_dock_zero_reset = 0;                       // 置 1 清零行程原点并重新记录两端行程
+volatile int8_t   dbg_dock_test_dir   = 0;                       // 无遥控台架点动: 1=正转, -1=反转, 0=停 (限时自动归0, 遥控解锁自动让位)
+volatile uint16_t dbg_dock_test_ms    = 1000u;                   // 无遥控单次点动最长时长 (ms, 默认1000防飞车, 上限15000)
 
 /* ==================== EmberProbe 观测曲线变量 ==================== */
 volatile uint8_t  dbg_yaw_online;
@@ -507,7 +509,52 @@ static void Dock2006Update(uint32_t now)
     dbg_dock_current = gimbal_2006->measure.real_current;
     dbg_dock_spd_fb  = gimbal_2006->measure.speed_aps;
 
-    const int8_t dir = (gimbal_cmd_recv.gimbal_mode == GIMBAL_ZERO_FORCE) ? 0 : gimbal_cmd_recv.motor2006_dir;
+    static int8_t   dock_test_last_dir = 0;
+    static uint32_t dock_test_t0       = 0;
+    int8_t dir = 0;
+    if (gimbal_cmd_recv.gimbal_mode != GIMBAL_ZERO_FORCE)
+    {
+        // 遥控已解锁: 自动清零无遥控台架测试覆盖, 完全交回 VRA 旋钮
+        dbg_dock_test_dir  = 0;
+        dock_test_last_dir = 0;
+        dir                = gimbal_cmd_recv.motor2006_dir;
+    }
+    else
+    {
+        // 无遥控/急停台架测试: 仅驱动结合 2006 (Yaw/Pitch 仍保持零力), 限时自动归 0 且保留全部堵转卸力保护
+        int8_t test_dir = dbg_dock_test_dir;
+        if (test_dir > 0)
+            test_dir = 1;
+        else if (test_dir < 0)
+            test_dir = -1;
+
+        if (test_dir == 0)
+        {
+            dock_test_last_dir = 0;
+            dir                = 0;
+        }
+        else
+        {
+            if (test_dir != dock_test_last_dir)
+            {
+                dock_test_t0       = now;
+                dock_test_last_dir = test_dir;
+            }
+            uint32_t max_ms = dbg_dock_test_ms;
+            if (max_ms > 15000u)
+                max_ms = 15000u;
+            if (max_ms == 0u || (uint32_t)(now - dock_test_t0) >= max_ms)
+            {
+                dbg_dock_test_dir  = 0;
+                dock_test_last_dir = 0;
+                dir                = 0;
+            }
+            else
+            {
+                dir = test_dir;
+            }
+        }
+    }
 
     // 急停或VRA旋钮回中: 停止卸力并自动解除堵转锁存
     if (dir == 0)
