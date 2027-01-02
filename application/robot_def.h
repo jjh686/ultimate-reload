@@ -54,8 +54,8 @@
 
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数
-#define YAW_CHASSIS_ALIGN_ECD 3350  // 云台和底盘对齐指向相同方向时的电机编码器值,若对云台有机械改动需要修改
-#define YAW_ECD_GREATER_THAN_4096 0 // ALIGN_ECD值是否大于4096,是为1,否为0;用于计算云台偏转角度
+#define YAW_CHASSIS_ALIGN_ECD 6795  // 云台和底盘对齐指向相同方向时的电机编码器值(实测6795),若对云台有机械改动需要修改
+#define YAW_ECD_GREATER_THAN_4096 1 // ALIGN_ECD值是否大于4096,是为1,否为0(CalcOffsetAngle已统一±180°折算)
 #define PITCH_HORIZON_ECD 6241      // 云台处于水平位置(0°)时实测编码器值(正面工作区),若对云台有机械改动需要修改
 #define PITCH_ECD_SAFE_MIN 5720u    // 连杆正面安全编码器下限(下死点约5450, 低头过冲约5850, 留250+格安全距离防翻死点且不误触发)
 #define PITCH_ECD_SAFE_MAX 6800u    // 连杆正面安全编码器上限(抬头-21°约6570, 越界自动卸力)
@@ -71,7 +71,7 @@
 
 // 重装云台双 GM6020(电压模式 0x1FF) 实物 ID 定义
 #define GIMBAL_PITCH_MOTOR_ID   1u      // Pitch GM6020 (CAN2, rx=0x205)
-#define GIMBAL_YAW_MOTOR_ID     2u      // Yaw   GM6020 (CAN2, rx=0x206)
+#define GIMBAL_YAW_MOTOR_ID     2u      // Yaw   GM6020 (云台CAN1/底盘CAN2共享总线, rx=0x206)
 #define GIMBAL_DOCK_2006_ID     4u      // 结合机构 M2006 (CAN2, rx=0x204)
 
 // 重装 Pitch 空载/重载双重力前馈参数 (电压 counts)
